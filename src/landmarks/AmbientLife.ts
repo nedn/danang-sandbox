@@ -501,12 +501,62 @@ export class AmbientLife {
   }
 
   private buildStreetLife(roads?: RoadsData): void {
+    const drivableCls = new Set([
+      'motorway', 'motorway_link', 'trunk', 'trunk_link',
+      'primary', 'primary_link', 'secondary', 'secondary_link',
+      'tertiary', 'tertiary_link', 'residential', 'unclassified',
+      'service', 'living_street',
+    ]);
+    interface RoadSeg { ax: number; az: number; bx: number; bz: number; half: number; roadIdx: number }
+    const cellSize = 28;
+    const grid = new Map<string, RoadSeg[]>();
+    const allRoads = roads?.roads ?? [];
+    for (let rIdx = 0; rIdx < allRoads.length; rIdx++) {
+      const r = allRoads[rIdx];
+      if (r.bridge || !drivableCls.has(r.cls)) continue;
+      const half = (r.width || 7) / 2;
+      for (let i = 1; i < r.points.length; i++) {
+        const [ax, az] = r.points[i - 1], [bx, bz] = r.points[i];
+        const seg: RoadSeg = { ax, az, bx, bz, half, roadIdx: rIdx };
+        const pad = half + 3.0;
+        const minX = Math.floor((Math.min(ax, bx) - pad) / cellSize);
+        const maxX = Math.floor((Math.max(ax, bx) + pad) / cellSize);
+        const minZ = Math.floor((Math.min(az, bz) - pad) / cellSize);
+        const maxZ = Math.floor((Math.max(az, bz) + pad) / cellSize);
+        for (let cx = minX; cx <= maxX; cx++) {
+          for (let cz = minZ; cz <= maxZ; cz++) {
+            const k = `${cx},${cz}`;
+            let list = grid.get(k);
+            if (!list) { list = []; grid.set(k, list); }
+            list.push(seg);
+          }
+        }
+      }
+    }
+    const hitsOtherRoad = (x: number, z: number, roadIdx: number, margin: number): boolean => {
+      const cx = Math.floor(x / cellSize), cz = Math.floor(z / cellSize);
+      const list = grid.get(`${cx},${cz}`);
+      if (!list) return false;
+      for (let i = 0; i < list.length; i++) {
+        const s = list[i];
+        if (s.roadIdx === roadIdx) continue;
+        const dx = s.bx - s.ax, dz = s.bz - s.az;
+        const lenSq = dx * dx + dz * dz;
+        const t = lenSq > 1e-4 ? Math.max(0, Math.min(1, ((x - s.ax) * dx + (z - s.az) * dz) / lenSq)) : 0;
+        const px = s.ax + dx * t, pz = s.az + dz * t;
+        const lim = s.half + margin;
+        if ((x - px) * (x - px) + (z - pz) * (z - pz) < lim * lim) return true;
+      }
+      return false;
+    };
+
     let n = 5;
     const rnd = () => {
       n = (Math.imul(n, 1664525) + 1013904223) >>> 0;
       return n / 4294967296;
     };
-    for (const r of roads?.roads ?? []) {
+    for (let rIdx = 0; rIdx < allRoads.length; rIdx++) {
+      const r = allRoads[rIdx];
       if (r.bridge || !['residential', 'tertiary', 'secondary', 'primary'].includes(r.cls)) continue;
       const half = (r.width || 7) / 2;
       for (let i = 1; i < r.points.length; i++) {
@@ -517,32 +567,36 @@ export class AmbientLife {
         for (const sd of [-1, 1]) {
           const nx = -tz * sd, nz = tx * sd;
           const w = half + 1.0;
-          this.walkPaths.push({
-            ax: ax + nx * w + tx * 5,
-            az: az + nz * w + tz * 5,
-            bx: bx + nx * w - tx * 5,
-            bz: bz + nz * w - tz * 5,
-            len: L - 10,
-            seed: rnd(),
-          });
+          const wax = ax + nx * w + tx * 5, waz = az + nz * w + tz * 5;
+          const wbx = bx + nx * w - tx * 5, wbz = bz + nz * w - tz * 5;
+          const wmx = (wax + wbx) * 0.5, wmz = (waz + wbz) * 0.5;
+          if (!hitsOtherRoad(wmx, wmz, rIdx, 0.35)) {
+            this.walkPaths.push({ ax: wax, az: waz, bx: wbx, bz: wbz, len: L - 10, seed: rnd() });
+          }
           for (let s = 8 + rnd() * 14; s < L - 8; s += 12 + rnd() * 34) {
             if (rnd() < 0.2 && r.cls !== 'residential') {
               const o = half - 1.15;
-              this.spots.push({
-                x: ax + tx * s + nx * o,
-                z: az + tz * s + nz * o,
-                yaw: Math.atan2(-tx * -sd, -tz * -sd),
-                car: true,
-                variant: Math.floor(rnd() * 5),
-                tint: rnd(),
-              });
+              const sx = ax + tx * s + nx * o, sz = az + tz * s + nz * o;
+              if (!hitsOtherRoad(sx, sz, rIdx, 1.0)) {
+                this.spots.push({
+                  x: sx,
+                  z: sz,
+                  yaw: Math.atan2(-tx * -sd, -tz * -sd),
+                  car: true,
+                  variant: Math.floor(rnd() * 5),
+                  tint: rnd(),
+                });
+              }
             } else {
               const c = 2 + Math.floor(rnd() * 5);
               for (let k = 0; k < c && s + k * 0.72 < L - 6; k++) {
                 const o = half + 1.25 + rnd() * 0.12;
+                const sx = ax + tx * (s + k * 0.72) + nx * o;
+                const sz = az + tz * (s + k * 0.72) + nz * o;
+                if (hitsOtherRoad(sx, sz, rIdx, 0.65)) continue;
                 this.spots.push({
-                  x: ax + tx * (s + k * 0.72) + nx * o,
-                  z: az + tz * (s + k * 0.72) + nz * o,
+                  x: sx,
+                  z: sz,
                   yaw: Math.atan2(-nx, -nz) + (rnd() - 0.5) * 0.25,
                   car: false,
                   variant: 0,
@@ -699,7 +753,8 @@ export class AmbientLife {
       mixer.clipAction(clip).play();
       mixer.update(0.15);
     }
-    inst.group.position.set(0, 0.24, 0.17);
+    inst.group.position.set(0, 0.18, 0.02);
+    inst.group.rotation.x = -0.08;
     inst.group.updateMatrixWorld(true);
 
     const out: THREE.InstancedMesh[] = [];
@@ -1068,12 +1123,18 @@ export class AmbientLife {
       inst.group.visible = false;
       this.nearPedsGroup.add(inst.group);
 
-      // Optional woven Vietnamese nón lá conical straw hat on Head bone (~40% of near crowd)
+      // Optional woven Vietnamese nón lá conical straw hat on Head bone (~40% of near crowd).
+      // Divide by Head bone world scale because Quaternius Modular rigs carry CharacterArmature scale=100!
       if (src.nonLa || i % 5 === 0) {
         const headBone = inst.group.getObjectByName('Head');
         if (headBone) {
+          inst.group.updateMatrixWorld(true);
+          const ws = new THREE.Vector3();
+          headBone.getWorldScale(ws);
+          const inv = ws.y > 1e-4 ? 1 / ws.y : 1;
           const hat = M.createNonLaMesh(0.92);
-          hat.position.set(0, 0.14, 0.005);
+          hat.scale.setScalar(inv);
+          hat.position.set(0, 0.14 * inv, 0.005 * inv);
           headBone.add(hat);
         }
       }

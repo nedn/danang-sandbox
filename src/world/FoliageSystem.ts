@@ -117,6 +117,7 @@ function impostorMaterials(k: 'a' | 'b', half: number): { mat: THREE.MeshStandar
       .replace('#include <worldpos_vertex>', '#if defined( USE_ENVMAP ) || defined( DISTANCE ) || defined ( USE_SHADOWMAP ) || defined ( USE_TRANSMISSION ) || NUM_SPOT_LIGHT_COORDS > 0\nvec4 worldPosition = vec4(ip + transformed * is + uFogSunDir * 3.0, 1.0);\n#endif');
   const map = Assets.tex[`tree_${k}_imp`];
   const mat = new THREE.MeshStandardMaterial({ map, roughness: 0.74, metalness: 0, alphaTest: 0.33, alphaToCoverage: quality.msaa > 0, side: THREE.DoubleSide });
+  mat.customProgramCacheKey = () => `tree-impostor-${k}`;
   mat.onBeforeCompile = (sh) => {
     Object.assign(sh.uniforms, sway, { tN: { value: Assets.tex[`tree_${k}_impn`] } });
     sh.vertexShader = vtx(sh.vertexShader);
@@ -129,7 +130,9 @@ function impostorMaterials(k: 'a' | 'b', half: number): { mat: THREE.MeshStandar
       )
       .replace('#include <lights_fragment_end>', TRANSLUCENCY);
   };
-  return { mat, depth: depthFor(vtx, map) };
+  const depth = depthFor(vtx, map);
+  depth.customProgramCacheKey = () => `tree-impostor-depth-${k}`;
+  return { mat, depth };
 }
 
 /** Fuller multi-plane leaf clusters surrounding the simplified scanned branches (+ matching phượng vĩ flame blooms) */
@@ -155,6 +158,7 @@ function clusterMaterials(k: 'a' | 'b'): { mat: THREE.MeshStandardMaterial; dept
       .replace('#include <worldpos_vertex>', '#if defined( USE_ENVMAP ) || defined( DISTANCE ) || defined ( USE_SHADOWMAP ) || defined ( USE_TRANSMISSION ) || NUM_SPOT_LIGHT_COORDS > 0\nvec4 worldPosition = vec4(wp + uFogSunDir * 1.3 * is, 1.0);\n#endif');
   const map = Assets.tex[`tree_${k}_card`];
   const mat = new THREE.MeshStandardMaterial({ map, roughness: 0.62, metalness: 0, alphaTest: 0.34, alphaToCoverage: quality.msaa > 0, side: THREE.DoubleSide });
+  mat.customProgramCacheKey = () => `tree-cluster-${k}`;
   mat.onBeforeCompile = (sh) => {
     Object.assign(sh.uniforms, sway);
     sh.vertexShader = vtx(sh.vertexShader);
@@ -164,7 +168,9 @@ function clusterMaterials(k: 'a' | 'b'): { mat: THREE.MeshStandardMaterial; dept
       .replace('#include <normal_fragment_maps>', 'normal = normalize((viewMatrix * vec4(vNw + (diffuseColor.rgb - 0.06) * 1.5, 0.0)).xyz);')
       .replace('#include <lights_fragment_end>', TRANSLUCENCY);
   };
-  return { mat, depth: depthFor(vtx, map) };
+  const depth = depthFor(vtx, map);
+  depth.customProgramCacheKey = () => `tree-cluster-depth-${k}`;
+  return { mat, depth };
 }
 
 /** Multi-plane enhanced canopy cluster geometry: adds a cross-offset filler card for lush volume from street level */
@@ -607,8 +613,10 @@ function palmMaterials(near: boolean): {
         float h = fract(sin(dot(ip, vec2(12.9898, 78.233))) * 43758.5453);
         vTone = mix(vec3(0.86, 0.92, 0.85), vec3(1.16, 1.10, 0.94), h) * mix(0.80, 1.06, uv.y); }`
       );
+  const lodTag = near ? 'near' : 'far';
   const map = frondShared ?? (frondShared = frondAtlasTexture());
   const crown = new THREE.MeshStandardMaterial({ map, roughness: 0.48, alphaTest: 0.33, alphaToCoverage: quality.msaa > 0, side: THREE.DoubleSide });
+  crown.customProgramCacheKey = () => `palm-crown-${lodTag}`;
   crown.onBeforeCompile = (sh) => {
     Object.assign(sh.uniforms, sway);
     sh.vertexShader = vtx(sh.vertexShader);
@@ -619,12 +627,22 @@ function palmMaterials(near: boolean): {
   };
   const S = Assets.surfaces.palmbark;
   const trunk = new THREE.MeshStandardMaterial({ map: S.diff, normalMap: S.nor, color: '#bfb09c', roughness: 0.88 });
+  trunk.customProgramCacheKey = () => `palm-trunk-${lodTag}`;
   trunk.onBeforeCompile = (sh) => {
     Object.assign(sh.uniforms, sway);
     sh.vertexShader = vtx(sh.vertexShader);
   };
   const coconut = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.52, metalness: 0.04 });
+  coconut.customProgramCacheKey = () => `palm-coconut-${lodTag}`;
   coconut.onBeforeCompile = (sh) => {
+    Object.assign(sh.uniforms, sway);
+    sh.vertexShader = vtx(sh.vertexShader);
+  };
+  const crownDepth = depthFor(vtx, map);
+  crownDepth.customProgramCacheKey = () => `palm-crown-depth-${lodTag}`;
+  const trunkDepth = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking });
+  trunkDepth.customProgramCacheKey = () => `palm-trunk-depth-${lodTag}`;
+  trunkDepth.onBeforeCompile = (sh) => {
     Object.assign(sh.uniforms, sway);
     sh.vertexShader = vtx(sh.vertexShader);
   };
@@ -632,15 +650,8 @@ function palmMaterials(near: boolean): {
     trunk,
     crown,
     coconut,
-    crownDepth: depthFor(vtx, map),
-    trunkDepth: (() => {
-      const m = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking });
-      m.onBeforeCompile = (sh) => {
-        Object.assign(sh.uniforms, sway);
-        sh.vertexShader = vtx(sh.vertexShader);
-      };
-      return m;
-    })(),
+    crownDepth,
+    trunkDepth,
   };
 }
 let frondShared: THREE.CanvasTexture | null = null;

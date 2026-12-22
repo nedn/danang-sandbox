@@ -121,7 +121,7 @@ export function styleWalkerMaterial(
                 outC = ax > 0.44 ? uSkin : uShirt;
                 rOut = ax > 0.44 ? 0.58 : 0.84;
               }
-              if (by > 0.54 && ax < 0.17) outC = uCollar;
+              if (by > 0.57 && ax < 0.105 && vBindP.z > -0.04) outC = uCollar;
             } else if (by > 0.81 || (by > 0.69 && vBindP.z < -0.025)) {
               // Hair cap on crown and back of head (raw UAL1 faces +Z)
               outC = uHair; rOut = 0.68;
@@ -702,8 +702,9 @@ export class Vehicles {
       riderMixer.update(0.15);
     }
 
-    // Position rider cleanly ON TOP of Vespa cognac saddle with hands near handlebar grips
-    riderInst.group.position.set(0, 0.24, 0.17);
+    // Position rider cleanly ON TOP of Vespa cognac saddle with hands gripping handlebars
+    riderInst.group.position.set(0, 0.18, 0.02);
+    riderInst.group.rotation.x = -0.08;
 
     const wrap = new THREE.Group();
     wrap.add(bike.group, riderInst.group);
@@ -919,9 +920,41 @@ export class Vehicles {
     if (this.disposed) return;
 
     // Hide wheeled landing gear & capture animated control surfaces (GLTFLoader strips '.' from names!)
+    // Upgrade Sketchbook airplane.glb finish with glossy pearl-white clearcoat, charcoal propeller,
+    // and Da Nang coastal blue trim accents matching the twin seaplane floats.
+    const hullCoat = new THREE.MeshPhysicalMaterial({
+      color: 0xf4f7fa,
+      roughness: 0.28,
+      metalness: 0.18,
+      clearcoat: 0.85,
+      clearcoatRoughness: 0.12,
+    });
+    const trimBlue = new THREE.MeshPhysicalMaterial({
+      color: 0x0b5ea8,
+      roughness: 0.26,
+      metalness: 0.26,
+      clearcoat: 0.9,
+      clearcoatRoughness: 0.1,
+    });
+    const propMat = new THREE.MeshStandardMaterial({
+      color: 0x262d36,
+      roughness: 0.36,
+      metalness: 0.58,
+    });
     plane.group.traverse((obj) => {
       if (/^wheel_fl/i.test(obj.name)) {
         obj.visible = false;
+        return;
+      }
+      const mesh = obj as THREE.Mesh;
+      if (!mesh.isMesh) return;
+      const pname = mesh.parent?.name ?? '';
+      if (/^rotor/i.test(mesh.name) || /^rotor/i.test(pname)) {
+        mesh.material = propMat;
+      } else if (/^(rudder|aileron|elevator)/i.test(mesh.name) || /^(rudder|aileron|elevator)/i.test(pname)) {
+        mesh.material = trimBlue;
+      } else {
+        mesh.material = hullCoat;
       }
     });
 
