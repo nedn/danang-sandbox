@@ -1,7 +1,8 @@
+import { APT, aptPlateau } from './airportSite';
 import * as THREE from 'three';
 import { Assets } from '../render/Assets';
 import { NOISE_GLSL } from '../render/shaderPatches';
-import type { LanduseData, TerrainMeta, WaterData } from '../core/types';
+import type { LanduseData, RoadsData, TerrainMeta, WaterData } from '../core/types';
 
 export function pointInRing(x: number, z: number, ring: [number, number][]): boolean {
   let inside = false;
@@ -16,6 +17,9 @@ export function pointInRing(x: number, z: number, ring: [number, number][]): boo
   return inside;
 }
 
+/** Stretch of the Han lined with quay walls rather than beach */
+const inQuayZone = (x: number, z: number) => x > -760 && x < 1150 && z > -3300 && z < 2700;
+
 export class TerrainSystem {
   readonly mesh: THREE.Group;
   readonly meta: TerrainMeta;
@@ -25,6 +29,9 @@ export class TerrainSystem {
   private readonly material: THREE.MeshStandardMaterial;
   private splatPixels: Uint8ClampedArray | null = null;
   private splatSize = 0;
+  /** River cells dredged so water reaches the foot of the quay wall */
+  private readonly quayBed: number[] = [];
+  private readonly street = { value: null as THREE.DataTexture | null };
 
   constructor(
     scene: THREE.Scene,
@@ -39,7 +46,9 @@ export class TerrainSystem {
 
     this.carveWaterPolygons(water);
     this.smoothShoreline();
+    for (const i of this.quayBed) this.heights[i] = Math.min(this.heights[i], -3.2);
     this.gradeAirfield();
+    this.levelTerminalSite();
     this.heightTexture = this.buildHeightDataTexture();
     this.splatTex = this.buildSplatTexture(landuse);
     this.material = this.buildMaterial();
@@ -92,6 +101,21 @@ export class TerrainSystem {
     }
   }
 
+  /** Terminals, apron and forecourt stand on one level platform, as built */
+  private levelTerminalSite(): void {
+    const { width: w, height: h, minX, maxX, minZ, maxZ } = this.meta;
+    for (let r = 0; r < h; r++) {
+      const z = minZ + (r / (h - 1)) * (maxZ - minZ);
+      if (z < 100 || z > 1300) continue;
+      for (let c = 0; c < w; c++) {
+        const x = minX + (c / (w - 1)) * (maxX - minX);
+        if (x < -3100 || x > -2350) continue;
+        const k = aptPlateau(x, z);
+        if (k > 0) this.heights[r * w + c] += (APT.level - this.heights[r * w + c]) * k;
+      }
+    }
+  }
+
   /**
    * Lightly ensures DEM cells strictly inside river/ocean polygons sit below sea level
    * so y=0 water never z-fights against noisy DEM bridge/river pixels.
@@ -140,6 +164,7 @@ export class TerrainSystem {
           }
           if (!inHole) {
             this.heights[idx] = Math.min(h, -1.2);
+            if (inQuayZone(x, z)) this.quayBed.push(idx);
             break;
           }
         }
@@ -253,6 +278,50 @@ export class TerrainSystem {
     return tex;
   }
 
+  /**
+   * Bakes the street grid so plots line up with the frontage they belong to: R = nearest street bearing (mod 90 deg),
+   * G = distance to its kerb, B = riverside promenade zone
+   */
+  setStreets(roads: RoadsData, river: [number, number][]): void {
+    const n = 2048, { minX, maxX, minZ, maxZ } = this.meta;
+    const kx = n / (maxX - minX), kz = n / (maxZ - minZ), R = 46;
+    const data = new Uint8Array(n * n * 4), best = new Float32Array(n * n).fill(R);
+    const stamp = (ax: number, az: number, bx: number, bz: number, half: number, reach: number, put: (i: number, d: number) => void) => {
+      const dx = bx - ax, dz = bz - az, l2 = dx * dx + dz * dz || 1, m = reach + half;
+      const c0 = Math.max(0, Math.floor((Math.min(ax, bx) - m - minX) * kx)), c1 = Math.min(n - 1, Math.ceil((Math.max(ax, bx) + m - minX) * kx));
+      const r0 = Math.max(0, Math.floor((Math.min(az, bz) - m - minZ) * kz)), r1 = Math.min(n - 1, Math.ceil((Math.max(az, bz) + m - minZ) * kz));
+      for (let r = r0; r <= r1; r++) for (let c = c0; c <= c1; c++) {
+        const x = minX + (c + 0.5) / kx, z = minZ + (r + 0.5) / kz;
+        const t = Math.max(0, Math.min(1, ((x - ax) * dx + (z - az) * dz) / l2));
+        const d = Math.hypot(x - ax - dx * t, z - az - dz * t) - half;
+        if (d < reach) put(r * n + c, d);
+      }
+    };
+    for (let i = 0; i < n * n; i++) data[i * 4 + 1] = 255;
+    for (const r of roads.roads) {
+      if (r.cls === 'runway' || r.cls === 'footway' || r.bridge) continue;
+      for (let i = 1; i < r.points.length; i++) {
+        const [ax, az] = r.points[i - 1], [bx, bz] = r.points[i];
+        const q = ((Math.atan2(bz - az, bx - ax) / (Math.PI / 2)) % 1 + 1) % 1;
+        stamp(ax, az, bx, bz, (r.width || 7) / 2, R, (k, d) => {
+          if (d >= best[k]) return;
+          best[k] = d;
+          data[k * 4] = Math.round(q * 255);
+          data[k * 4 + 1] = Math.max(0, Math.min(255, Math.round(d * 5)));
+        });
+      }
+    }
+    for (let i = 1; i < river.length; i++) {
+      const [ax, az] = river[i - 1], [bx, bz] = river[i];
+      if (!inQuayZone(ax, az) || !inQuayZone(bx, bz)) continue;
+      stamp(ax, az, bx, bz, 0, 60, (k, d) => (data[k * 4 + 2] = Math.max(data[k * 4 + 2], Math.round(255 * Math.min(1, (60 - d) / 20)))));
+    }
+    const t = new THREE.DataTexture(data, n, n, THREE.RGBAFormat);
+    t.minFilter = t.magFilter = THREE.LinearFilter;
+    t.needsUpdate = true;
+    this.street.value = t;
+  }
+
   private buildMaterial(): THREE.MeshStandardMaterial {
     const S = Assets.surfaces;
     const { minX, maxX, minZ, maxZ } = this.meta;
@@ -263,7 +332,7 @@ export class TerrainSystem {
         tSand: { value: S.sand.diff }, tSandN: { value: S.sand.nor },
         tGrass: { value: S.grass.diff }, tGrassN: { value: S.grass.nor },
         tRock: { value: S.rock.diff }, tRockN: { value: S.rock.nor },
-        tCity: { value: S.concrete.diff }, tSoil: { value: S.soil.diff },
+        tCity: { value: S.concrete.diff }, tSoil: { value: S.soil.diff }, tPave: { value: S.paving.diff }, tStreet: this.street,
         uBox: { value: new THREE.Vector4(minX, minZ, 1 / (maxX - minX), 1 / (maxZ - minZ)) },
       });
       sh.vertexShader = sh.vertexShader
@@ -274,11 +343,13 @@ export class TerrainSystem {
           '#include <common>',
           `#include <common>
           varying vec3 vW; varying vec3 vWN;
-          uniform sampler2D tSplat, tSand, tSandN, tGrass, tGrassN, tRock, tRockN, tCity, tSoil; uniform vec4 uBox;
+          uniform sampler2D tSplat, tSand, tSandN, tGrass, tGrassN, tRock, tRockN, tCity, tSoil, tPave, tStreet; uniform vec4 uBox;
           vec3 gNrm; float gRough;
           ${NOISE_GLSL}
           // Two rotated scales of each photo texture hide tiling from street level up to the air
-          vec3 tex2(sampler2D t, vec2 p, float far) { vec3 a = texture2D(t, p).rgb; vec3 b = texture2D(t, mat2(0.8, -0.6, 0.6, 0.8) * p * 0.137 + 0.31).rgb; return mix(a, b, 0.35 + 0.45 * far); }`
+          vec3 tex2(sampler2D t, vec2 p, float far) { vec3 a = texture2D(t, p).rgb; vec3 b = texture2D(t, mat2(0.8, -0.6, 0.6, 0.8) * p * 0.137 + 0.31).rgb; return mix(a, b, 0.35 + 0.45 * far); }
+          // Same with explicit gradients, safe inside the per-surface branches below
+          vec3 tex2g(sampler2D t, vec2 p, float far, vec2 gx, vec2 gy) { const mat2 R = mat2(0.8, -0.6, 0.6, 0.8); vec3 a = textureGrad(t, p, gx, gy).rgb; vec3 b = textureGrad(t, R * p * 0.137 + 0.31, R * gx * 0.137, R * gy * 0.137).rgb; return mix(a, b, 0.35 + 0.45 * far); }`
         )
         .replace(
           '#include <map_fragment>',
@@ -290,28 +361,79 @@ export class TerrainSystem {
           float slope = 1.0 - normalize(vWN).y;
           vec3 gr = tex2(tGrass, p / 3.2, far); float gl0 = dot(gr, vec3(0.33));
           vec3 grass = mix(vec3(0.105, 0.150, 0.045), vec3(0.175, 0.190, 0.072), macro) * (0.35 + gl0 * 2.3) * mix(0.78, 1.15, meso);
-          vec3 sand = tex2(tSand, p / 3.6, far) * vec3(1.80, 2.00, 2.45) * mix(0.9, 1.07, meso);
-          vec3 rock = tex2(tRock, vec2(p.x + p.y, vW.y * 1.4) / 9.0, far) * vec3(1.15, 1.45, 2.90);
           vec3 forest = mix(vec3(0.040, 0.072, 0.018), vec3(0.085, 0.118, 0.034), meso) * (0.55 + gl0 * 1.6);
-          vec3 cityC = tex2(tCity, p / 5.0, far) * vec3(2.0, 1.93, 1.80) * mix(0.72, 1.12, meso);
-          vec3 soil = tex2(tSoil, p / 3.0, far) * vec3(1.25, 1.28, 1.35);
-          // Urban lots mix paving slabs, bare earth and scrub
-          float lot = dnFbm(p * 0.021 + wob * 0.8 + 70.0);
-          vec3 city = mix(cityC, soil, smoothstep(0.58, 0.72, meso * 0.45 + lot * 0.6) * 0.8);
-          city = mix(city, grass, smoothstep(0.57, 0.65, meso * 0.35 + (1.0 - lot) * 0.65));
+          vec2 suv = (p - uBox.xy) * uBox.zw; vec3 st = texture2D(tStreet, suv).rgb;
+          float kerbD = st.g * 51.0, prom = st.b;
+          sp.r *= 1.0 - smoothstep(0.1, 0.5, prom);
           vec3 w = smoothstep(0.12, 0.72, sp + (meso - 0.5) * 0.4);
-          vec3 alb = mix(city, grass, w.g); alb = mix(alb, forest, w.b); alb = mix(alb, sand, w.r);
-          float rk = smoothstep(0.24, 0.42, slope + (meso - 0.5) * 0.18) * (1.0 - w.r); alb = mix(alb, rock, rk);
+          float rk = smoothstep(0.24, 0.42, slope + (meso - 0.5) * 0.18) * (1.0 - w.r);
+          vec2 gx = dFdx(p), gy = dFdy(p), rp = vec2(p.x + p.y, vW.y * 1.4) / 9.0, rgx = dFdx(rp), rgy = dFdy(rp);
+          float aa = max(fwidth(p.x), fwidth(p.y));
+          // Each surface is only evaluated where it shows
+          vec3 city = grass;
+          if ((1.0 - w.r) * (1.0 - w.g) * (1.0 - w.b) * (1.0 - rk) > 0.004) {
+          vec3 cityC = tex2g(tCity, p / 5.0, far, gx / 5.0, gy / 5.0) * vec3(2.0, 1.93, 1.80) * mix(0.72, 1.12, meso);
+          vec3 soil = tex2g(tSoil, p / 3.0, far, gx / 3.0, gy / 3.0) * vec3(1.25, 1.28, 1.35);
+          // City blocks: back-to-back plots squared to their street, each its own courtyard, slab, garden or alley
+          float bear = texelFetch(tStreet, ivec2(clamp(suv, 0.0, 0.9999) * 2048.0), 0).r * 1.5707963;
+          vec2 q = vec2(cos(bear) * p.x + sin(bear) * p.y, -sin(bear) * p.x + cos(bear) * p.y);
+          float row = floor(q.y / 15.0), wd = 7.0 + 5.0 * dnHash(vec2(row, bear * 9.0)); q.x += dnHash(vec2(row, 3.7)) * 11.0;
+          vec2 cell = vec2(floor(q.x / wd), row), cf = vec2(fract(q.x / wd) * wd, fract(q.y / 15.0) * 15.0);
+          float h0 = dnHash(cell + bear * 31.0), h1 = dnHash(cell * 1.7 + 11.3);
+          float fine = 1.0 - smoothstep(0.05, 0.35, aa), mid = 1.0 - smoothstep(0.35, 2.4, aa);
+          float edge = min(min(cf.x, wd - cf.x), min(cf.y, 15.0 - cf.y));
+          // Cement slab with casting joints and damp, mossy edges
+          vec2 js = abs(fract(q / 2.6) - 0.5) * 2.6; float jt = smoothstep(1.27, 1.295, max(js.x, js.y)) * fine;
+          vec3 yard = cityC * mix(vec3(0.85, 0.84, 0.81), vec3(1.28, 1.23, 1.14), h1) * (1.0 - 0.45 * jt);
+          yard = mix(yard, yard * vec3(0.52, 0.60, 0.44), (1.0 - smoothstep(0.1, 1.7, edge + meso * 1.6)) * 0.8);
+          // Terracotta or patterned cement tile
+          vec2 tq = q / 0.4, tf = abs(fract(tq) - 0.5); float gt = smoothstep(0.46, 0.49, max(tf.x, tf.y)) * fine;
+          float chk = mod(floor(tq.x) + floor(tq.y), 2.0);
+          vec3 tcol = h1 < 0.5 ? mix(vec3(0.235, 0.098, 0.060), vec3(0.29, 0.135, 0.085), dnHash(floor(tq))) : mix(vec3(0.33, 0.31, 0.27), mix(vec3(0.33, 0.31, 0.27), vec3(0.155, 0.175, 0.175), chk), fine);
+          vec3 tiled = tcol * mix(0.75, 1.12, meso) * (1.0 - 0.4 * gt);
+          // Kitchen garden: planted beds between trodden earth
+          float bed = smoothstep(0.35, 0.65, abs(fract(q.x / 1.5) - 0.5) * 2.0 + (meso - 0.5) * 0.5);
+          vec3 garden = mix(mix(soil, soil * 0.8 + grass * 0.4, 0.5), mix(forest * 1.5, grass, h1), mix(0.62, bed, mid));
+          garden = mix(garden, grass * 0.95, step(0.55, h1));
+          vec3 earth = mix(soil * vec3(1.0, 0.95, 0.86), grass, smoothstep(0.50, 0.66, meso * 0.6 + macro * 0.45));
+          vec3 plot = h0 < 0.36 ? yard : h0 < 0.52 ? tiled : h0 < 0.83 ? garden : earth;
+          // Boundary walls and the contact shade they throw
+          float wall = (1.0 - smoothstep(0.10, 0.10 + max(aa, 0.03), edge)) * mid;
+          plot *= mix(1.0, 0.62, (1.0 - smoothstep(0.1, 0.8, edge)) * mid); plot = mix(plot, cityC * 1.65, wall * 0.75);
+          // Every third row backs on to a cement alley (kiet)
+          float al = (1.0 - smoothstep(1.15, 1.15 + max(aa, 0.05), min(cf.y, 15.0 - cf.y))) * step(0.62, dnHash(vec2(floor((row + step(7.5, cf.y)) + 0.5), 8.1)));
+          plot = mix(plot, cityC * 1.15 * (1.0 - 0.35 * jt), al);
+          // Hard-paved frontage, then open scrub once no street serves the land
+          plot = mix(cityC * 1.1 * (1.0 - 0.35 * jt), plot, smoothstep(1.5, 5.0, kerbD + (meso - 0.5) * 3.0));
+          city = mix(plot, mix(earth, grass, 0.65), smoothstep(37.0, 45.0, kerbD + (macro - 0.5) * 10.0));
+          // Riverside esplanade: granite setts with lawn panels
+          if (prom > 0.35) {
+          vec3 pv = mix(textureGrad(tPave, q / 2.4, gx / 2.4, gy / 2.4).rgb, vec3(0.135), 0.35 + 0.5 * far) / 0.135;
+          vec2 lp = abs(fract(q / vec2(19.0, 14.0)) - 0.5); float lawn = 1.0 - smoothstep(0.33, 0.335 + aa * 0.06, max(lp.x, lp.y));
+          city = mix(city, mix(vec3(0.255, 0.235, 0.205) * pv * mix(0.85, 1.08, meso), grass * 1.05, lawn), smoothstep(0.35, 0.6, prom)); }
+          }
+          vec3 alb = mix(city, grass, w.g); alb = mix(alb, forest, w.b); 
+          if (w.r > 0.004) alb = mix(alb, tex2g(tSand, p / 3.6, far, gx / 3.6, gy / 3.6) * vec3(1.80, 2.00, 2.45) * mix(0.9, 1.07, meso), w.r);
+          if (rk > 0.004) alb = mix(alb, tex2g(tRock, rp, far, rgx, rgy) * vec3(1.15, 1.45, 2.90), rk);
+          if (prom > 0.5 && vW.y < 1.1) alb = mix(alb, vec3(dot(tex2g(tSoil, p / 4.0, far, gx / 4.0, gy / 4.0), vec3(0.4))) * vec3(1.5, 1.5, 1.35), smoothstep(0.5, 0.9, prom) * (1.0 - smoothstep(0.5, 1.1, vW.y)));
           // Swash zone: wet sand is darker and mirror-smooth
           float wet = 1.0 - smoothstep(0.12, 0.75, vW.y + (meso - 0.5) * 0.35);
+          // Closed jungle canopy seen from afar: crown-sized domes with shaded gaps
+          vec2 cq = p / 11.0 + wob * 1.5, ci = floor(cq); float cd = 9.0, cv = 0.0;
+          if (w.b > 0.02 && aa < 11.0) { for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) { vec2 g = ci + vec2(i, j); vec2 o = vec2(dnHash(g), dnHash(g + 57.0)); float d = length(cq - g - o) / (0.75 + 0.5 * dnHash(g + 9.0)); if (d < cd) { cd = d; cv = dnHash(g + 21.0); } }
+            float cf2 = 1.0 - smoothstep(4.0, 11.0, aa); vec3 cr = mix(vec3(0.030, 0.062, 0.014), vec3(0.105, 0.135, 0.036), cv * 0.75 + macro * 0.25) * mix(1.25, 0.30, smoothstep(0.1, 0.85, cd));
+            alb = mix(alb, mix(vec3(0.050, 0.078, 0.021), cr, cf2), w.b * (1.0 - rk) * mix(0.55, 1.0, smoothstep(30.0, 160.0, camD))); }
+          else alb = mix(alb, vec3(0.050, 0.078, 0.021), w.b * (1.0 - rk));
           alb *= mix(1.0, 0.5, wet);
           alb *= mix(vec3(1.0), vec3(0.42, 0.62, 0.62), smoothstep(0.0, -3.0, vW.y) );
           diffuseColor.rgb = alb;
           gRough = mix(mix(0.93, 0.26, wet), 0.9, w.g);
           float nk = 1.0 - smoothstep(30.0, 220.0, camD); gNrm = vec3(0.0, 0.0, 1.0);
           if (nk > 0.0) {
-            vec3 nS = texture2D(tSandN, p / 3.6).xyz * 2.0 - 1.0, nG = texture2D(tGrassN, p / 3.2).xyz * 2.0 - 1.0, nR = texture2D(tRockN, vec2(p.x + p.y, vW.y * 1.4) / 9.0).xyz * 2.0 - 1.0;
-            vec3 n = mix(vec3(0.0, 0.0, 1.0), nG, max(w.g, w.b)); n = mix(n, nS, w.r); n = mix(n, nR, rk);
+            vec3 n = vec3(0.0, 0.0, 1.0); float wg = max(w.g, w.b);
+            if (wg > 0.004) n = mix(n, textureGrad(tGrassN, p / 3.2, gx / 3.2, gy / 3.2).xyz * 2.0 - 1.0, wg);
+            if (w.r > 0.004) n = mix(n, textureGrad(tSandN, p / 3.6, gx / 3.6, gy / 3.6).xyz * 2.0 - 1.0, w.r);
+            if (rk > 0.004) n = mix(n, textureGrad(tRockN, rp, rgx, rgy).xyz * 2.0 - 1.0, rk);
             gNrm = normalize(mix(vec3(0.0, 0.0, 1.0), n, nk * (1.0 - wet * 0.8)));
           }`.replace('smoothstep(0.0, -3.0, vW.y)', '1.0 - smoothstep(-3.0, 0.0, vW.y)')
         )
@@ -370,6 +492,7 @@ export class TerrainSystem {
         geo.setIndex(idx);
         const m = new THREE.Mesh(geo, this.material);
         m.receiveShadow = true;
+        m.renderOrder = 0.8; // last of the opaque pass: early-Z then skips all ground behind buildings and trees
         group.add(m);
       }
     }
@@ -410,9 +533,8 @@ export class TerrainSystem {
     const h01 = this.heights[r1 * width + c0];
     const h11 = this.heights[r1 * width + c1];
 
-    const h0 = h00 + (h10 - h00) * fu;
-    const h1 = h01 + (h11 - h01) * fu;
-    return h0 + (h1 - h0) * fv;
+    // Same diagonal as buildTerrainTiles, so kerbs and props sit exactly on the rendered triangles
+    return fu + fv < 1 ? h00 + (h10 - h00) * fu + (h01 - h00) * fv : h11 + (h01 - h11) * (1 - fu) + (h10 - h11) * (1 - fv);
   }
 
   dispose(): void {
@@ -422,5 +544,6 @@ export class TerrainSystem {
     this.material.dispose();
     this.splatTex.dispose();
     this.heightTexture.dispose();
+    this.street.value?.dispose();
   }
 }

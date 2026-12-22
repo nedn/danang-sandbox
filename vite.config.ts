@@ -9,5 +9,8 @@ export default defineConfig({
   build: {
     target: 'es2022',
     sourcemap: false,
+    // Three.js rarely changes: its own chunk downloads in parallel and stays cached across deploys
+    rollupOptions: { output: { manualChunks: (id) => (id.includes('node_modules/three') ? 'three' : undefined) } },
+    chunkSizeWarningLimit: 900,
   },
 });

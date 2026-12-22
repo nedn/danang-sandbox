@@ -143,6 +143,8 @@ export interface BridgeDeckSpan {
   width: number;
   /** Peak deck height above water (meters) */
   deckHeight: number;
+  /** Fraction of the length used by each ramp; the rest is level at deckHeight (default: one continuous arch) */
+  ramp?: number;
   /** Railings run between these distances from the start, in meters; set by registerBridgeDeck */
   rails?: [number, number];
 }

@@ -24,6 +24,9 @@ function smoothstep(edge0: number, edge1: number, x: number): number {
   return t * t * (3 - 2 * t);
 }
 
+/** Sun movement (about half an hour) beyond which the sky is re-baked in one go instead of tile by tile */
+const SUN_JUMP = 0.15;
+
 const SKY_VERT = /* glsl */ `
 varying vec3 vDir;
 void main() {
@@ -91,6 +94,7 @@ export class SkySystem {
   private pmrem: THREE.PMREMGenerator | null = null;
   private envRT: THREE.WebGLRenderTarget | null = null;
   private envDirty = true;
+  private jumped = false;
   private cascadesDirty = true;
   private frame = 0;
   private timeOfDay = 16.2;
@@ -269,7 +273,9 @@ export class SkySystem {
     b.uAmbBot.value.copy(u.uGround.value as THREE.Color).lerp(base, 0.45).multiplyScalar(0.8);
     b.uAmbBot.value.add(new THREE.Color(0.03, 0.018, 0.009).multiplyScalar(night));
     b.uNightSky.value.setRGB(0.0042, 0.0072, 0.0155).multiplyScalar(night);
-    if (this.bakedSun.distanceTo(st.sunDir) > 0.002) {
+    const moved = this.bakedSun.distanceTo(st.sunDir);
+    if (moved > 0.002) {
+      if (moved > SUN_JUMP) this.jumped = true;
       this.bakedSun.copy(st.sunDir);
       this.baker.markDirty();
       this.cascadesDirty = true;
@@ -278,6 +284,9 @@ export class SkySystem {
 
   /** GPU-side work: sky bake tiles + environment map refresh. Must run outside the main render. */
   prerender(renderer: THREE.WebGLRenderer, dt: number, immediate = false): void {
+    // Exposure and lights follow the clock at once, so after a jump the old sky would glare until the tiles caught up
+    immediate ||= this.jumped;
+    this.jumped = false;
     if (immediate) this.baker.bakeNow(renderer);
     else this.baker.update(renderer, dt);
     if (this.envDirty || immediate) {

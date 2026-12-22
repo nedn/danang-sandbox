@@ -5,6 +5,7 @@ import type { SkySystem } from './SkySystem';
 import { FOG_GLSL, NOISE_GLSL, sharedUniforms } from '../render/shaderPatches';
 import { SKY_MAP_GLSL } from '../render/SkyBaker';
 import { quality } from '../render/quality';
+import { PASS, type SceneCuller } from '../render/SceneCuller';
 
 const WATER_VERT = /* glsl */ `
 varying vec3 vW; varying vec4 vRefl;
@@ -16,7 +17,7 @@ void main() {
 }
 `;
 
-const WATER_FRAG = /* glsl */ `
+const WATER_FRAG = /* glsl */ `#define DN_NOISE_TEX
 varying vec3 vW; varying vec4 vRefl;
 uniform float uTime, uNight, uReflOn; uniform vec3 uLightDir, uLightCol, uFogCol, uAmb; uniform vec4 uBox;
 uniform sampler2D uHeightTex, uWaves, uRefl, uSkyA, uSkyB; uniform float uSkyMix;
@@ -50,13 +51,13 @@ void main() {
   vec2 suv = skyUV(R); vec3 sky = mix(texture2D(uSkyA, suv).rgb, texture2D(uSkyB, suv).rgb, uSkyMix);
   sky = mix(sky, dnFogColor(R, uFogCol), (1.0 - smoothstep(0.0, 0.09, R.y)) * 0.8);
   vec3 refl = sky;
-  if (uReflOn > 0.5) {
+  if (uReflOn > 0.0) {
     vec2 off = n * vec2(0.55, 1.1) * mix(1.0, 0.35, smoothstep(50.0, 900.0, dist));
     vec2 ruv = vRefl.xy / vRefl.w + off * 0.22; vec4 rc = vec4(0.0); float wsum = 0.0;
     // Vertical smear mimics how ripples stretch reflections toward the viewer
     float st = 0.004 + 0.016 * rough;
     for (int i = -2; i <= 2; i++) { float w = 1.0 - abs(float(i)) * 0.28; rc += texture2D(uRefl, clamp(ruv + vec2(0.0, float(i) * st), 0.002, 0.998)) * w; wsum += w; }
-    rc /= wsum; refl = mix(sky, rc.rgb / max(rc.a, 1e-3), clamp(rc.a, 0.0, 1.0));
+    rc /= wsum; refl = mix(sky, rc.rgb / max(rc.a, 1e-3), clamp(rc.a, 0.0, 1.0) * uReflOn);
   }
 
   // Light absorbed through the water column: pale sand -> turquoise -> deep blue; the Han carries green silt
@@ -323,14 +324,16 @@ export class WaterSystem {
   }
 
   /** Mirrors the scene across the waterline into a half-float target (skyline, bridges, boats, neon) */
-  renderReflection(renderer: THREE.WebGLRenderer, scene: THREE.Scene, camera: THREE.PerspectiveCamera, hide: THREE.Object3D[], w: number, h: number): void {
+  renderReflection(renderer: THREE.WebGLRenderer, scene: THREE.Scene, camera: THREE.PerspectiveCamera, hide: THREE.Object3D[], w: number, h: number, culler?: SceneCuller): void {
     const u = this.uniforms;
     const near = camera.position.y < 420 && camera.position.y > 0.05 && this.waterNearby(camera);
-    if (!quality.reflections || !near) {
+    if (!quality.reflections || !near || !this.waterVisible(renderer, camera)) {
       u.uReflOn.value = 0;
+      this.fade = 0;
       return;
     }
-    u.uReflOn.value = 1;
+    this.fade = Math.min(1, this.fade + (this.jumped ? 1 : 0.08));
+    u.uReflOn.value = this.fade;
     const rw = Math.max(64, Math.round(w * quality.reflectionScale)), rh = Math.max(64, Math.round(h * quality.reflectionScale));
     if (this.reflRT.width !== rw || this.reflRT.height !== rh) this.reflRT.setSize(rw, rh);
 
@@ -365,6 +368,7 @@ export class WaterSystem {
     renderer.shadowMap.autoUpdate = false;
     const cc = renderer.getClearColor(new THREE.Color()), ca = renderer.getClearAlpha();
     renderer.setClearColor(0x000000, 0);
+    culler?.prepare(c, PASS.reflection, rh);
     renderer.setRenderTarget(this.reflRT);
     renderer.clear();
     renderer.render(scene, c);
@@ -374,6 +378,56 @@ export class WaterSystem {
     this.mesh.visible = true;
     hide.forEach((o, i) => (o.visible = vis[i]));
   }
+
+  /**
+   * Asks the GPU whether any water survived the depth test in recent frames, so streets that merely run near
+   * the river skip the mirror pass. Results arrive a frame or two late; a jump of the camera assumes "visible".
+   */
+  private waterVisible(renderer: THREE.WebGLRenderer, camera: THREE.PerspectiveCamera): boolean {
+    const gl = renderer.getContext() as WebGL2RenderingContext;
+    if (this.gl !== gl) {
+      this.gl = gl;
+      this.mesh.onBeforeRender = (_r, _s, cam) => {
+        if (cam === this.reflCam || this.pending || this.counting) return;
+        this.query ??= gl.createQuery();
+        if (!this.query) return;
+        gl.beginQuery(gl.ANY_SAMPLES_PASSED_CONSERVATIVE, this.query);
+        this.counting = true;
+      };
+      this.mesh.onAfterRender = () => {
+        if (!this.counting) return;
+        gl.endQuery(gl.ANY_SAMPLES_PASSED_CONSERVATIVE);
+        this.counting = false;
+        this.pending = true;
+      };
+    }
+    camera.getWorldDirection(this.dir);
+    this.jumped = camera.position.distanceTo(this.lastPos) > 12 || this.dir.dot(this.lastDir) < 0.94;
+    this.lastPos.copy(camera.position);
+    this.lastDir.copy(this.dir);
+    if (this.pending && this.query && gl.getQueryParameter(this.query, gl.QUERY_RESULT_AVAILABLE)) {
+      this.pending = false;
+      this.hidden = gl.getQueryParameter(this.query, gl.QUERY_RESULT) ? 0 : this.hidden + 1;
+    }
+    if (this.jumped) this.hidden = 0;
+    return this.hidden < 3;
+  }
+  /** The old query died with its context */
+  handleContextRestored(): void {
+    this.query = null;
+    this.pending = this.counting = false;
+    this.hidden = 0;
+  }
+  private gl: WebGL2RenderingContext | null = null;
+  private query: WebGLQuery | null = null;
+  private pending = false;
+  private counting = false;
+  private hidden = 0;
+  private fade = 0;
+  private jumped = true;
+  private readonly dir = new THREE.Vector3();
+  private readonly lastPos = new THREE.Vector3(1e9, 0, 0);
+  private readonly lastDir = new THREE.Vector3();
 
   /** Cheap visibility probe so inland streets never pay for the mirror pass */
   private waterNearby(camera: THREE.PerspectiveCamera): boolean {
@@ -391,6 +445,7 @@ export class WaterSystem {
     this.mesh.geometry.dispose();
     (this.mesh.material as THREE.Material).dispose();
     this.reflRT.dispose();
+    if (this.query) this.gl?.deleteQuery(this.query);
     (this.uniforms.uWaves.value as THREE.Texture).dispose();
     this.elevatedLakesGroup.traverse((obj) => {
       if (obj instanceof THREE.Mesh) obj.geometry.dispose();

@@ -4,7 +4,8 @@ import type { BridgeDeckSpan, MoveQuery, MoveResult, Solid, TravelMode, WorldQue
 import { Assets } from './render/Assets';
 import { PostPipeline } from './render/PostPipeline';
 import { quality } from './render/quality';
-import { installShaderPatches } from './render/shaderPatches';
+import { PASS, SceneCuller } from './render/SceneCuller';
+import { enableNoiseTexture, installShaderPatches } from './render/shaderPatches';
 import { WorldLoader } from './world/WorldLoader';
 import { WorldManager } from './world/WorldManager';
 import { LandmarksManager } from './landmarks/LandmarksManager';
@@ -114,6 +115,7 @@ export class DaNangApp {
   private readonly gameplay: GameplayController;
 
   private readonly post: PostPipeline;
+  private readonly culler: SceneCuller;
   private pixelRatio = 1;
   private needsSkyBake = true;
   private frameDt = 0.016;
@@ -139,6 +141,7 @@ export class DaNangApp {
       antialias: false, // MSAA happens in the HDR scene target
       powerPreference: 'high-performance',
     });
+    enableNoiseTexture(this.renderer);
     this.pixelRatio = Math.min(window.devicePixelRatio || 1, quality.pixelRatioCap);
     this.renderer.setPixelRatio(this.pixelRatio);
     this.renderer.setSize(width, height);
@@ -152,10 +155,13 @@ export class DaNangApp {
     this.post.setSize(width * this.pixelRatio, height * this.pixelRatio);
     this.renderer.domElement.addEventListener('webglcontextrestored', () => {
       this.world?.sky.handleContextRestored();
+      this.world?.water.handleContextRestored();
       this.needsSkyBake = true;
     });
 
     this.scene = new THREE.Scene();
+
+    this.culler = new SceneCuller(this.renderer, this.scene);
 
     // Sky dome radius in SkySystem is 48000, so far plane must clear it comfortably
     this.camera = new THREE.PerspectiveCamera(58, width / height, 0.5, 62000);
@@ -217,6 +223,9 @@ export class DaNangApp {
       // Opening hero spawn: west approach of Dragon Bridge facing East across the Han River
       this.gameplay.teleportToLandmarkId('dragon-bridge');
 
+      this.culler.flush();
+      await this.precompile();
+      if (this.disposed) return;
       // Warm up one simulation & render tick so shadows, sky, water & traffic are in place
       this.advance(0.016);
       this.renderFrame();
@@ -228,6 +237,24 @@ export class DaNangApp {
       console.error('[DaNangApp] Failed to initialize world:', err);
       this.gameplay.setLoadingProgress(1.0, `Error loading world: ${String(err)}`);
     }
+  }
+
+  /** Links every shader in parallel off the main thread, against the final lights, environment and render target */
+  private async precompile(): Promise<void> {
+    this.world!.sky.prerender(this.renderer, 0, true);
+    this.needsSkyBake = false;
+    this.renderer.setRenderTarget(this.post.sceneRT);
+    const linked = this.renderer.compileAsync(this.scene, this.camera);
+    this.renderer.setRenderTarget(null);
+    await Promise.race([linked, new Promise((r) => setTimeout(r, 6000))]);
+    this.culler.precompile = (roots) => {
+      const list = { traverse: (f: (o: THREE.Object3D) => void) => roots.forEach(f), traverseVisible: () => {} } as unknown as THREE.Object3D;
+      const target = this.renderer.getRenderTarget();
+      this.renderer.setRenderTarget(this.post.sceneRT);
+      const done = this.renderer.compileAsync(list, this.camera, this.scene);
+      this.renderer.setRenderTarget(target);
+      return done;
+    };
   }
 
   private yieldFrame(): Promise<void> {
@@ -245,8 +272,8 @@ export class DaNangApp {
       this.lastTimeMs = now;
       if (this.ready) {
         this.advance(dt, now);
+        this.renderFrame();
       }
-      this.renderFrame();
     };
     this.rafId = requestAnimationFrame(tick);
   }
@@ -271,10 +298,12 @@ export class DaNangApp {
     }
     const { sky, water } = this.world;
     this.camera.updateMatrixWorld();
+    this.culler.begin();
     sky.prerender(this.renderer, this.frameDt, this.needsSkyBake);
     this.needsSkyBake = false;
     const w = this.renderer.domElement.width, h = this.renderer.domElement.height;
-    water.renderReflection(this.renderer, this.scene, this.camera, [sky.skyMesh, this.world.terrain.mesh, this.world.roads.group, ...(this.landmarks ? [this.landmarks.ambientLife.trafficGroup] : [])], w, h);
+    water.renderReflection(this.renderer, this.scene, this.camera, [sky.skyMesh, this.world.terrain.mesh, this.world.roads.group, ...(this.landmarks ? [this.landmarks.ambientLife.trafficGroup] : [])], w, h, this.culler);
+    this.culler.prepare(this.camera, PASS.main, h);
     this.post.render(this.renderer, this.scene, this.camera, {
       sunDir: sky.state.sunDir,
       exposure: sky.state.exposure,
@@ -303,15 +332,15 @@ export class DaNangApp {
     const cap = Math.min(window.devicePixelRatio || 1, quality.pixelRatioCap);
     let next = this.pixelRatio;
     if (this.slowFrames > 45) next = Math.max(Math.min(0.6, cap), this.pixelRatio * 0.85);
-    else if (this.fastFrames > 420 && this.pixelRatio < cap && !this.downshifted) next = Math.min(cap, this.pixelRatio * 1.12);
+    else if (this.fastFrames > 420 * (1 + this.downshifts) && this.pixelRatio < cap && this.downshifts < 3) next = Math.min(cap, this.pixelRatio * 1.12);
     if (next === this.pixelRatio) return;
-    if (next < this.pixelRatio) this.downshifted = true;
+    if (next < this.pixelRatio) this.downshifts++; // a passing slow spell may recover, repeated ones settle
     this.pixelRatio = next;
     this.slowFrames = this.fastFrames = 0;
     this.renderer.setPixelRatio(next);
     this.handleResize();
   }
-  private downshifted = false;
+  private downshifts = 0;
 
   private readonly handleResize = (): void => {
     const width = Math.max(1, this.container.clientWidth || window.innerWidth);
@@ -401,6 +430,7 @@ export class DaNangApp {
         ready: this.ready,
         world: this.world?.getStats() ?? null,
         landmarks: this.landmarks?.getStats() ?? null,
+        culler: this.culler.getStats(),
         quality: quality.level,
         pixelRatio: this.pixelRatio,
         render: {
@@ -422,6 +452,7 @@ export class DaNangApp {
     this.disposed = true;
     if (this.rafId !== null) cancelAnimationFrame(this.rafId);
     window.removeEventListener('resize', this.handleResize);
+    this.culler.dispose();
     this.gameplay.dispose();
     this.landmarks?.dispose();
     this.world?.dispose();

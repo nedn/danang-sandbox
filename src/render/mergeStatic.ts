@@ -1,7 +1,8 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 
-const CELL = 700;
+/** SceneCuller cuts merged meshes back into small clusters, so merging city-wide costs no culling */
+const CELL = 1e6;
 
 /**
  * Collapses the hundreds of small hand-placed landmark meshes into one mesh per material and area.
@@ -27,9 +28,10 @@ export function mergeStaticMeshes(root: THREE.Group, sources: THREE.Object3D[], 
   const c = new THREE.Vector3();
   for (const [m, mw] of cand) {
     const mat = m.material as THREE.Material;
-    let g = m.geometry.index ? m.geometry.toNonIndexed() : m.geometry.clone();
-    if (!g.attributes.normal) g.computeVertexNormals();
+    const g = m.geometry.index && !m.geometry.attributes.normal ? m.geometry.toNonIndexed() : m.geometry.clone();
+    if (!g.attributes.normal) g.computeVertexNormals(); // unindexed, so flat
     const n = g.attributes.position.count;
+    if (!g.index) g.setIndex(Array.from({ length: n }, (_, i) => i));
     if (!g.attributes.uv) g.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(n * 2), 2));
     if (mat.vertexColors) {
       if (!g.attributes.color) continue;
@@ -37,10 +39,11 @@ export function mergeStaticMeshes(root: THREE.Group, sources: THREE.Object3D[], 
     g.morphAttributes = {};
     g.applyMatrix4(mw);
     if (mw.determinant() < 0) {
-      for (const a of Object.values(g.attributes) as THREE.BufferAttribute[]) for (let i = 0; i < n; i += 3) for (let k = 0; k < a.itemSize; k++) {
-        const t = a.getComponent(i, k);
-        a.setComponent(i, k, a.getComponent(i + 1, k));
-        a.setComponent(i + 1, k, t);
+      const ix = g.index!;
+      for (let i = 0; i < ix.count; i += 3) {
+        const t = ix.getX(i);
+        ix.setX(i, ix.getX(i + 1));
+        ix.setX(i + 1, t);
       }
     }
     g.computeBoundingSphere();
@@ -68,3 +71,44 @@ export function mergeStaticMeshes(root: THREE.Group, sources: THREE.Object3D[], 
   }
   return removed;
 }
+
+/** Joins the map chunks of a finished static group into one mesh per material and shadow role */
+export function mergeChunks(group: THREE.Group): number {
+  group.updateMatrixWorld(true);
+  const sets = new Map<string, THREE.Mesh[]>();
+  for (const o of group.children) {
+    const m = o as THREE.Mesh;
+    if (!m.isMesh || (m as unknown as THREE.InstancedMesh).isInstancedMesh || Array.isArray(m.material) || !m.visible || m.children.length || !m.frustumCulled || m.userData.keepSeparate) continue;
+    const g = m.geometry;
+    m.updateMatrix();
+    if (!g.index || g.groups.length || m.customDepthMaterial || Object.keys(g.morphAttributes).length || g.drawRange.count !== Infinity || !m.matrix.equals(IDENTITY)) continue;
+    const layout = Object.keys(g.attributes).sort().map((k) => {
+      const a = g.attributes[k];
+      return `${k}:${a.itemSize}:${a.normalized}:${a.array.constructor.name}`;
+    });
+    const key = [m.material.uuid, m.castShadow, m.receiveShadow, m.renderOrder, ...layout].join('|');
+    const l = sets.get(key);
+    if (l) l.push(m);
+    else sets.set(key, [m]);
+  }
+  let removed = 0;
+  for (const list of sets.values()) {
+    if (list.length < 2) continue;
+    const geo = mergeGeometries(list.map((m) => m.geometry));
+    if (!geo) continue;
+    const mesh = new THREE.Mesh(geo, list[0].material);
+    mesh.castShadow = list[0].castShadow;
+    mesh.receiveShadow = list[0].receiveShadow;
+    mesh.renderOrder = list[0].renderOrder;
+    mesh.name = list[0].name;
+    mesh.matrixAutoUpdate = false;
+    group.add(mesh);
+    for (const m of list) {
+      m.removeFromParent();
+      m.geometry.dispose();
+    }
+    removed += list.length - 1;
+  }
+  return removed;
+}
+const IDENTITY = new THREE.Matrix4();

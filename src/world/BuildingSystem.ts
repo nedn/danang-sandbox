@@ -1,11 +1,12 @@
+import { APT, aptToWorld } from './airportSite';
 import * as THREE from 'three';
-import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import type { BuildingsData, BuildingStyle, LanduseData, RoadsData, WaterData } from '../core/types';
-import { latLonToWorld } from '../core/geo';
+import { LANDMARKS, latLonToWorld } from '../core/geo';
 import { Assets } from '../render/Assets';
 import { quality } from '../render/quality';
 import { createFacadeMaterial, facadeUniforms } from './facadeMaterial';
-import { BLADE_COLS, BLADE_ROWS, buildBladeSignAtlas, buildNamedSignAtlas } from './signAtlas';
+import { buildNamedSignAtlas } from './signAtlas';
+import { FLOOR_H, GROUND_H, PARAPET, TubeHouses, hash, houseTop, wallColor, type RoofKind } from './tubeHouses';
 import { pointIn, type Collision } from './Collision';
 import type { TerrainSystem } from './TerrainSystem';
 
@@ -101,45 +102,62 @@ const HERO_EXCLUSIONS: ExclusionZone[] = [
 
 // Terminal T1/T2 + seagull roof + jet bridges + parked airliners + concrete apron + curbside + ATC connecting ramp
 // Plus Love Lock Bridge & Carp-Dragon riverfront promenade (shore-snapped west of 16.0631, 108.2305)
-const [APT_TERM_X, APT_TERM_Z] = latLonToWorld(16.0545, 108.2066);
+const [APT_CX, APT_CZ] = aptToWorld(-25, 340);
 const [LL_NOM_X, LL_NOM_Z] = latLonToWorld(16.0631, 108.2305);
 const HERO_OBBS: ObbExclusion[] = [
-  // Full Da Nang Airport Terminal + Apron + Jet Bridges + Parked Airliners + North/South Clearances + ATC zone
-  { cx: APT_TERM_X - 45, cz: APT_TERM_Z - 95, hx: 145, hz: 325, ax: 1, az: 0 },
+  // Real T1/T2 footprints + aprons + forecourt roads (handcrafted in AirportTerminal.ts)
+  { cx: APT_CX, cz: APT_CZ, hx: 155, hz: 385, ax: Math.cos(APT.yaw), az: -Math.sin(APT.yaw) },
   // Western airfield apron & taxiway clear box
   { cx: -3010, cz: 1800, hx: 690, hz: 2100, ax: 1, az: 0 },
   // Love Lock Bridge pier + Carp-Dragon pedestal + east riverbank plaza (keeps dry-land hotels east of promenade intact)
   { cx: LL_NOM_X - 66, cz: LL_NOM_Z - 18, hx: 52, hz: 68, ax: 1, az: 0 },
 ];
 
-// Warm Da Nang coastal resort & urban masonry palettes (breaks up repetitive grey/white grid towers)
-const STYLE_WALL_PALETTES: Record<BuildingStyle, string[]> = {
-  shophouse: ['#f7e8c4', '#f2cf9e', '#eed4b8', '#d7e6de', '#dce8f2', '#f3c6b6', '#e8ead6', '#f4f0e4', '#ecdcb9', '#d9c4b0'],
-  residential: ['#f2eadc', '#ecdab8', '#d9e3dc', '#dde5ee', '#ecd1c2', '#e9e6df', '#f4e0b8', '#e3d5c3'],
-  hotel: ['#f0e9dd', '#e7dac5', '#efe6d8', '#d8e5e6', '#e2d7c7', '#e9d8cb', '#cddae2', '#f3efe6', '#d9d3c7', '#c9d7de'],
-  commercial: ['#d4e0e6', '#bfd1dc', '#d8d4ca', '#c5d3d4', '#dedad0', '#cad8e0', '#b7c6ce'],
-  industrial: ['#c6cdd2', '#aeb8bf', '#d2d4d2', '#9fb0ba'],
-  civic: ['#f2e6c8', '#eae0c4', '#e4ddd0', '#f5efe2'], // warm French-colonial ochre/cream
-  religious: ['#f5e8cf', '#e8b9a8', '#f2dcb8', '#f7ede0'],
+const STYLE_WALL_PALETTES: Partial<Record<BuildingStyle, string[]>> = {
+  industrial: ['#c6cdd2', '#aeb8bf', '#d2d4d2', '#9fb0ba', '#8fb0c8'],
+  civic: ['#f6dc9c', '#f0d08a', '#f5ead0', '#f7efdc'], // French-colonial ochre and cream
+  religious: ['#f5e8cf', '#e8c08a', '#f2dcb8', '#f0c878'],
 };
+const TOWER_WALLS = ['#fbfaf6', '#f8f6ef', '#f4efe2', '#ffffff', '#efe4cf', '#ecd8b4', '#e3e8ea', '#f3ead8', '#d9dcdc', '#e6cfae'];
+const TOWER_ACCENTS = ['#5b4636', '#2d5573', '#8d98a0', '#c79a5b', '#b3906c', '#7e9196', '#6f7f8a'];
 
-const AWNING_PALETTE: [number, number, number][] = [
-  [0.08, 0.34, 0.24], // deep emerald
-  [0.52, 0.11, 0.09], // Vietnamese burgundy red
-  [0.08, 0.24, 0.46], // cobalt blue
-  [0.68, 0.46, 0.10], // mustard gold
-  [0.62, 0.26, 0.14], // terracotta
-  [0.14, 0.38, 0.42], // coastal teal
-  [0.72, 0.70, 0.64], // sun-bleached cream
-  [0.44, 0.47, 0.48], // weathered zinc
+/** Shows after dark: Da Nang outlines its riverfront and beach towers in coloured LEDs */
+const LED_COLORS: [number, number, number][] = [
+  [1.0, 0.72, 0.30], [0.95, 0.90, 0.78], [0.20, 0.66, 1.0], [1.0, 0.20, 0.12], [0.80, 0.22, 0.95], [0.20, 0.95, 0.55],
 ];
 
-const CROWN_LED_COLORS: [number, number, number][] = [
-  [1.0, 0.80, 0.42], // warm gold
-  [0.95, 0.92, 0.82], // champagne white
-  [0.32, 0.82, 0.96], // Han River cyan
-  [1.0, 0.56, 0.34], // sunset coral
+/** Facade archetypes: ids are the style codes of facadeMaterial.ts */
+const GLASS = 20, BALCONY = 21, FINS = 22, PUNCHED = 23, LOGGIA = 24, GABLE = 25, PODIUM = 26, PLAIN = 15;
+const TOWER_FLOOR = 3.4, LOBBY_H = 5;
+
+interface TowerLook {
+  arch: number;
+  wall?: string;
+  /** Corner radius in metres */
+  round?: number;
+  height?: number;
+  led?: number;
+  crown?: number;
+}
+/** Well-known towers get their real massing and cladding instead of a random draw */
+const KNOWN: [RegExp, TowerLook][] = [
+  [/^novotel$/i, { arch: LOGGIA, wall: '#e9e7e1', height: 146, led: 3, crown: 1 }],
+  [/azura/i, { arch: BALCONY, wall: '#ffffff', round: 4, led: 2 }],
+  [/la carte/i, { arch: BALCONY, wall: '#ffffff', crown: 2, led: 1 }],
+  [/soleil/i, { arch: GLASS, wall: '#dfe8ee', round: 6, led: 2 }],
+  [/nobu/i, { arch: GLASS, wall: '#cfd8dc', round: 7, led: 0 }],
+  [/mường thanh/i, { arch: PUNCHED, wall: '#f2e3c3', led: 0 }],
+  [/vinpearl/i, { arch: PUNCHED, wall: '#ead9bd', crown: 3, led: 0 }],
+  [/four points/i, { arch: BALCONY, wall: '#fbfaf6', crown: 2, led: 2 }],
+  [/hilton/i, { arch: FINS, wall: '#f4f2ec', led: 1 }],
+  [/courtyard/i, { arch: FINS, wall: '#f7f4ec', crown: 3, led: 2 }],
+  [/vietinbank|shb/i, { arch: GLASS, wall: '#9fb3c0', crown: 1, led: 2 }],
+  [/times square|futa/i, { arch: BALCONY, wall: '#f7f3ea', led: 1 }],
+  [/crowne|zen diamond/i, { arch: GLASS, wall: '#e9ecec', crown: 3, led: 4 }],
+  [/hoàng anh/i, { arch: LOGGIA, wall: '#efd9a8' }],
 ];
+/** Fillers for hotels OSM knows only as outlines */
+const HOTEL_NAMES = ['OCEAN HOTEL', 'BIỂN XANH HOTEL', 'SAO BIỂN HOTEL', 'HẢI ÂU HOTEL', 'SUNNY SEA', 'MÂY BIỂN HOTEL', 'BLUE WAVE', 'CÁT VÀNG HOTEL', 'SÓNG BIỂN', 'PEARL SEA HOTEL', 'BÌNH MINH HOTEL', 'GOLDEN SAND'];
 
 function hashStr(s: string): number {
   let h = 2166136261;
@@ -232,37 +250,12 @@ interface Bucket {
 }
 const newBucket = (): Bucket => ({ pos: [], norm: [], uv: [], col: [], b: [], idx: [] });
 
-type LayerName = 'wall' | 'flat' | 'tile' | 'metal' | 'prop' | 'trim' | 'glass' | 'rail' | 'blade';
+type LayerName = 'wall' | 'flat' | 'tile' | 'metal' | 'trim' | 'glass';
 type Chunk = Record<LayerName, Bucket>;
 
-/** Crisp Vietnamese balcony steel grille alpha-cutout texture (replaces 8+ box balusters per balcony -> 18x fewer tris!) */
-function buildBalconyGrilleTexture(): THREE.CanvasTexture {
-  const W = 128, H = 64;
-  const c = document.createElement('canvas');
-  c.width = W;
-  c.height = H;
-  const x = c.getContext('2d')!;
-  x.clearRect(0, 0, W, H);
-  // Top handrail + bottom bar + mid tie bar
-  x.fillStyle = '#25282c';
-  x.fillRect(0, 0, W, 6);
-  x.fillRect(0, H - 5, W, 5);
-  x.fillRect(0, Math.floor(H * 0.72), W, 3);
-  // Crisp vertical Vietnamese steel safety bars
-  for (let i = 0; i < 8; i++) {
-    x.fillRect(i * 16 + 6, 4, 4, H - 8);
-  }
-  const t = new THREE.CanvasTexture(c);
-  t.wrapS = THREE.RepeatWrapping;
-  t.wrapT = THREE.ClampToEdgeWrapping;
-  t.colorSpace = THREE.SRGBColorSpace;
-  t.anisotropy = quality.anisotropy;
-  return t;
-}
-
-/** Coarse occupancy raster used to place infill houses without touching roads, water, parks or real footprints */
+/** Raster of taken ground (1 built or reserved, 2 street) used to place infill houses and find street fronts */
 class Occupancy {
-  readonly cell = 3;
+  readonly cell = 2;
   readonly w: number;
   readonly h: number;
   readonly data: Uint8Array;
@@ -272,49 +265,45 @@ class Occupancy {
     this.data = new Uint8Array(this.w * this.h);
   }
   get(x: number, z: number): number {
-    const c = Math.floor((x - this.x0) / this.cell);
-    const r = Math.floor((z - this.z0) / this.cell);
+    const c = Math.floor((x - this.x0) / this.cell), r = Math.floor((z - this.z0) / this.cell);
     return c < 0 || r < 0 || c >= this.w || r >= this.h ? 1 : this.data[r * this.w + c];
   }
-  fill(ring: Pt[]): void {
+  /** Marks every cell whose centre is inside the ring; `grow` widens the spans by that many metres */
+  fill(ring: Pt[], value = 1, grow = 0): void {
     let lo = Infinity, hi = -Infinity;
     for (const [, z] of ring) {
       lo = Math.min(lo, z);
       hi = Math.max(hi, z);
     }
-    const r0 = Math.max(0, Math.floor((lo - this.z0) / this.cell));
-    const r1 = Math.min(this.h - 1, Math.floor((hi - this.z0) / this.cell));
+    const r0 = Math.max(0, Math.floor((lo - this.z0) / this.cell)), r1 = Math.min(this.h - 1, Math.floor((hi - this.z0) / this.cell));
+    const xs: number[] = [];
     for (let r = r0; r <= r1; r++) {
       const z = this.z0 + (r + 0.5) * this.cell;
-      const xs: number[] = [];
+      xs.length = 0;
       for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
-        const [xa, za] = ring[i];
-        const [xb, zb] = ring[j];
+        const [xa, za] = ring[i], [xb, zb] = ring[j];
         if (za > z !== zb > z) xs.push(xa + ((xb - xa) * (z - za)) / (zb - za));
       }
       xs.sort((a, b) => a - b);
       for (let k = 0; k + 1 < xs.length; k += 2) {
-        const c0 = Math.max(0, Math.floor((xs[k] - this.x0) / this.cell));
-        const c1 = Math.min(this.w - 1, Math.floor((xs[k + 1] - this.x0) / this.cell));
-        for (let c = c0; c <= c1; c++) this.data[r * this.w + c] = 1;
+        const c0 = Math.max(0, Math.ceil((xs[k] - grow - this.x0) / this.cell - 0.5)), c1 = Math.min(this.w - 1, Math.floor((xs[k + 1] + grow - this.x0) / this.cell - 0.5));
+        for (let c = c0; c <= c1; c++) this.data[r * this.w + c] = value;
       }
     }
   }
-  line(a: Pt, b: Pt, half: number): void {
-    const dx = b[0] - a[0], dz = b[1] - a[1];
-    const l = Math.hypot(dx, dz) || 1;
-    const nx = (-dz / l) * half, nz = (dx / l) * half;
-    const ex = (dx / l) * half * 0.5, ez = (dz / l) * half * 0.5;
-    this.fill([[a[0] - ex + nx, a[1] - ez + nz], [b[0] + ex + nx, b[1] + ez + nz], [b[0] + ex - nx, b[1] + ez - nz], [a[0] - ex - nx, a[1] - ez - nz]]);
+  disc(x: number, z: number, r: number): void {
+    this.fill(Array.from({ length: 14 }, (_, i): Pt => [x + Math.cos((i / 14) * 6.283) * r, z + Math.sin((i / 14) * 6.283) * r]));
   }
-}
-
-interface Lot {
-  ring: Pt[];
-  height: number;
-  style: BuildingStyle;
-  seed: number;
-  name?: string;
+  line(a: Pt, b: Pt, half: number, value: number): void {
+    const dx = b[0] - a[0], dz = b[1] - a[1], l = Math.hypot(dx, dz) || 1;
+    const nx = (-dz / l) * half, nz = (dx / l) * half, ex = (dx / l) * half * 0.5, ez = (dz / l) * half * 0.5;
+    this.fill([[a[0] - ex + nx, a[1] - ez + nz], [b[0] + ex + nx, b[1] + ez + nz], [b[0] + ex - nx, b[1] + ez - nz], [a[0] - ex - nx, a[1] - ez - nz]], value);
+  }
+  /** Distance to the first street cell from a point in a direction, or Infinity */
+  street(x: number, z: number, dx: number, dz: number, reach = 26): number {
+    for (let t = 1.5; t <= reach; t += 1.5) if (this.get(x + dx * t, z + dz * t) === 2) return t;
+    return Infinity;
+  }
 }
 
 interface IndexedWaterPoly {
@@ -326,63 +315,74 @@ interface IndexedWaterPoly {
   z1: number;
 }
 
-/** Composite vertex-colored wall-mounted outdoor AC condenser unit (+X outward normal, local origin on wall) */
-function buildAcUnitGeometry(): THREE.BufferGeometry {
-  const parts: THREE.BufferGeometry[] = [];
-  const addBox = (w: number, h: number, d: number, x: number, y: number, z: number, r: number, g: number, b: number) => {
-    const geo = new THREE.BoxGeometry(w, h, d).translate(x, y, z);
-    const cols = new Float32Array(geo.attributes.position.count * 3);
-    for (let i = 0; i < geo.attributes.position.count; i++) {
-      cols[i * 3] = r; cols[i * 3 + 1] = g; cols[i * 3 + 2] = b;
-    }
-    geo.setAttribute('color', new THREE.BufferAttribute(cols, 3));
-    parts.push(geo);
-  };
-  // Outer cabinet (sun-bleached cream-grey)
-  addBox(0.32, 0.56, 0.78, 0.22, 0.0, 0.0, 0.74, 0.73, 0.70);
-  // Dark recessed fan grille disc on front face (+X)
-  const fan = new THREE.CylinderGeometry(0.21, 0.21, 0.03, 8).rotateZ(Math.PI / 2).translate(0.385, 0.0, -0.10);
-  const fcols = new Float32Array(fan.attributes.position.count * 3);
-  for (let i = 0; i < fan.attributes.position.count; i++) {
-    fcols[i * 3] = 0.12; fcols[i * 3 + 1] = 0.13; fcols[i * 3 + 2] = 0.14;
-  }
-  fan.setAttribute('color', new THREE.BufferAttribute(fcols, 3));
-  parts.push(fan);
-  // Service grille louvers strip on right side of front
-  addBox(0.025, 0.36, 0.18, 0.385, 0.02, 0.25, 0.55, 0.56, 0.54);
-  // Two dark steel L-brackets anchoring to facade
-  addBox(0.34, 0.04, 0.04, 0.17, -0.30, -0.26, 0.25, 0.26, 0.27);
-  addBox(0.34, 0.04, 0.04, 0.17, -0.30, 0.26, 0.25, 0.26, 0.27);
-  return mergeGeometries(parts, false)!;
+/** Moves every wall inward by t metres (outward if negative), mitring the corners. Rings wind so that (-dz, dx) points out. */
+function inset(ring: Pt[], t: number): Pt[] {
+  return ring.map((p, i) => {
+    const a = ring[(i + ring.length - 1) % ring.length], b = ring[(i + 1) % ring.length];
+    const l1 = Math.hypot(p[0] - a[0], p[1] - a[1]) || 1, l2 = Math.hypot(b[0] - p[0], b[1] - p[1]) || 1;
+    const n1x = -(p[1] - a[1]) / l1, n1z = (p[0] - a[0]) / l1, n2x = -(b[1] - p[1]) / l2, n2z = (b[0] - p[0]) / l2;
+    const k = t / Math.max(0.35, 1 + n1x * n2x + n1z * n2z);
+    return [p[0] - (n1x + n2x) * k, p[1] - (n1z + n2z) * k];
+  });
 }
+
+/** Insets only when the result is still a sane, similarly wound polygon */
+function safeInset(ring: Pt[], t: number): Pt[] | null {
+  const r = inset(ring, t), a0 = signedAreaXZ(ring), a1 = signedAreaXZ(r);
+  if (a0 * a1 <= 0 || Math.abs(a1) < Math.abs(a0) * 0.4) return null;
+  for (let i = 0; i < r.length; i++) {
+    const j = (i + 1) % r.length;
+    if ((r[j][0] - r[i][0]) * (ring[j][0] - ring[i][0]) + (r[j][1] - r[i][1]) * (ring[j][1] - ring[i][1]) <= 0) return null;
+  }
+  return r;
+}
+
+/** Rounds convex right-angle-ish corners into short arcs */
+function roundCorners(ring: Pt[], radius: number): Pt[] {
+  const out: Pt[] = [];
+  ring.forEach((p, i) => {
+    const a = ring[(i + ring.length - 1) % ring.length], b = ring[(i + 1) % ring.length];
+    const l1 = Math.hypot(a[0] - p[0], a[1] - p[1]), l2 = Math.hypot(b[0] - p[0], b[1] - p[1]);
+    const u: Pt = [(a[0] - p[0]) / l1, (a[1] - p[1]) / l1], v: Pt = [(b[0] - p[0]) / l2, (b[1] - p[1]) / l2];
+    const turn = u[0] * v[1] - u[1] * v[0], dot = u[0] * v[0] + u[1] * v[1];
+    const r = Math.min(radius, l1 * 0.3, l2 * 0.3);
+    if (r < 1.5 || Math.abs(dot) > 0.5 || turn < 0) return void out.push(p);
+    for (let k = 0; k <= 5; k++) {
+      const t = k / 5, s = 1 - t;
+      out.push([p[0] + u[0] * r * s * s + v[0] * r * t * t, p[1] + u[1] * r * s * s + v[1] * r * t * t]);
+    }
+  });
+  return out;
+}
+
+const CHUNK = 760;
+const HOUSE_CHUNK = 640;
+/** Glass balustrades are too fine to see past this distance */
+const GLASS_RANGE = 700;
 
 export class BuildingSystem {
   readonly group = new THREE.Group();
+  private readonly houses = new TubeHouses(HOUSE_CHUNK);
   private readonly chunks = new Map<string, Chunk>();
   private readonly namedBucket = newBucket();
-  private readonly crownLedBucket = newBucket();
-  private readonly acMatrices: THREE.Matrix4[] = [];
-  private readonly maxAcUnits = quality.level === 'high' ? 2200 : quality.level === 'medium' ? 1200 : 500;
-  private readonly tmpObj = new THREE.Object3D();
-  private readonly chunkSize = 760;
+  private readonly ledBucket = newBucket();
   private readonly beaconMat = new THREE.PointsMaterial({ color: new THREE.Color(5, 0.25, 0.12), size: 3.2, sizeAttenuation: true, transparent: true, depthWrite: false });
-  private bladeMat!: THREE.MeshStandardMaterial;
+  private readonly beacons: number[] = [];
   private namedMat: THREE.MeshStandardMaterial | null = null;
-  private crownLedMat!: THREE.MeshStandardMaterial;
   private readonly materials: THREE.Material[] = [];
+  private readonly glassMeshes: THREE.Mesh[] = [];
   private readonly runwaySegs: [number, number, number, number][] = [];
   private readonly waterPolys: IndexedWaterPoly[] = [];
   private readonly namedAtlas: ReturnType<typeof buildNamedSignAtlas>;
+  private occ: Occupancy = new Occupancy(-5200, -5200, 2700, 6000);
   private buildingCount = 0;
   private infillCount = 0;
-  private balconyCount = 0;
-  private awningCount = 0;
-  private bladeCount = 0;
+  private towerCount = 0;
 
   constructor(
     scene: THREE.Scene,
     buildingsData: BuildingsData,
-    terrain: TerrainSystem,
+    private readonly terrain: TerrainSystem,
     landuse: LanduseData,
     roads: RoadsData,
     private readonly collision: Collision,
@@ -415,154 +415,586 @@ export class BuildingSystem {
       }
     }
 
-    // Pack real short OSM building names into a dynamic sign atlas (inspired by jeantimex/tokyo signs.js)
-    const realNames: string[] = [];
-    for (const b of buildingsData.buildings) {
-      if (b.name && (b.style === 'shophouse' || b.style === 'hotel' || b.style === 'commercial' || b.style === 'civic')) {
-        realNames.push(b.name);
-      }
-    }
-    this.namedAtlas = buildNamedSignAtlas(realNames);
+    // Real names go on the tallest buildings first
+    const named = buildingsData.buildings.filter((b) => b.name && (b.style === 'hotel' || b.style === 'commercial' || b.style === 'civic')).sort((a, b) => b.height - a.height);
+    this.namedAtlas = buildNamedSignAtlas([...HOTEL_NAMES, ...named.map((b) => b.name!)]);
 
-    const beacons: number[] = [];
-    const tint = new THREE.Color();
-    const realRings: Pt[][] = [];
+    this.markStreets(roads);
     const onRoad = roadCutter(roads);
-
+    const reserved: Pt[][] = [];
     for (const b of buildingsData.buildings) {
       if (!b.footprint || b.footprint.length < 3) continue;
       const ring = cleanRing(b.footprint);
       if (ring.length < 3 || Math.abs(signedAreaXZ(ring)) < 10) continue;
-      realRings.push(ring);
-      const seed = hashStr(b.id || `${ring[0][0].toFixed(1)},${ring[0][1].toFixed(1)}`);
-      const style: BuildingStyle = b.style in STYLE_ID ? b.style : 'shophouse';
-      const useOsm = b.color && /^#[0-9a-fA-F]{6}$/.test(b.color);
-      if (useOsm) tint.set(b.color!).lerp(new THREE.Color('#ebe8e0'), 0.3);
-      const top = this.addBuilding(
-        terrain,
-        { ring, height: Math.max(3.2, b.height || 8), style, seed, name: b.name },
-        useOsm ? tint : null,
-        onRoad(ring)
-      );
-      if (top !== null && b.height > 55) beacons.push(ring[0][0], top + 2, ring[0][1]);
+      reserved.push(ring);
+      if (this.blocked(ring)) continue;
+      const seed = (hashStr(b.id || `${ring[0][0].toFixed(1)},${ring[0][1].toFixed(1)}`) % 4096) / 4096;
+      this.addReal(signedAreaXZ(ring) > 0 ? ring.reverse() : ring, Math.max(3.2, b.height || 8), b.style, seed, b.name, onRoad(ring));
     }
+    this.fillBlocks(reserved, landuse, roads);
 
-    for (const lot of this.planInfill(terrain, realRings, landuse, roads)) {
-      if (this.addBuilding(terrain, lot, null) !== null) this.infillCount++;
-    }
-    this.flush();
-
-    if (beacons.length) {
-      const g = new THREE.BufferGeometry();
-      g.setAttribute('position', new THREE.Float32BufferAttribute(beacons, 3));
-      const pts = new THREE.Points(g, this.beaconMat);
-      pts.name = 'AviationBeacons';
-      this.group.add(pts);
-    }
+    const facade = createFacadeMaterial();
+    const facadeFar = createFacadeMaterial(true);
+    this.materials.push(facade, facadeFar);
+    this.houses.build(facade, facadeFar);
+    this.group.add(this.houses.group);
+    this.flush(facade);
+    this.occ = new Occupancy(0, 0, 2, 2); // the full raster is only needed while planning
     scene.add(this.group);
   }
 
-  /** OSM covers only part of Da Nang's housing; fill empty street frontage with tube houses so districts read as a real city */
-  private planInfill(terrain: TerrainSystem, real: Pt[][], landuse: LanduseData, roads: RoadsData): Lot[] {
-    const occ = new Occupancy(-5200, -5200, 2700, 6000);
-    for (const r of real) occ.fill(r);
-    for (const a of landuse.areas) {
-      if (['park', 'beach', 'forest', 'grass', 'airport', 'plaza', 'pier'].includes(a.kind) && a.polygon.length >= 3) occ.fill(a.polygon);
-    }
-    for (const r of roads.roads) {
-      const half = (r.width || 7) / 2 + (r.cls === 'runway' ? 185 : r.cls === 'service' || r.cls === 'footway' ? 0.8 : 2.2);
-      for (let i = 1; i < r.points.length; i++) occ.line(r.points[i - 1], r.points[i], half);
-    }
-    for (const e of HERO_EXCLUSIONS) {
-      const n = 12;
-      occ.fill(Array.from({ length: n }, (_, i): Pt => [e.x + Math.cos((i / n) * 6.283) * (e.r + 22), e.z + Math.sin((i / n) * 6.283) * (e.r + 22)]));
-    }
-    for (const o of HERO_OBBS) {
-      occ.fill(obbCorners(o, 18));
-    }
-
-    const cap = quality.level === 'high' ? 15000 : quality.level === 'medium' ? 10000 : 5500;
-    const lots: Lot[] = [];
-    const usable = roads.roads
-      .filter((r) => !r.bridge && ['residential', 'tertiary', 'secondary', 'primary'].includes(r.cls) && r.points.length >= 2)
-      .map((r) => ({ r, d: Math.hypot(r.points[0][0] - 200, r.points[0][1]) }))
-      .sort((a, b) => a.d - b.d);
-    let n = 7;
-    const rnd = () => {
-      n = (Math.imul(n, 1664525) + 1013904223) >>> 0;
-      return n / 4294967296;
-    };
-    for (const { r } of usable) {
-      if (lots.length >= cap) break;
-      const major = r.cls !== 'residential';
-      const half = (r.width || 7) / 2;
-      for (let i = 1; i < r.points.length; i++) {
-        const [ax, az] = r.points[i - 1];
-        const [bx, bz] = r.points[i];
-        const L = Math.hypot(bx - ax, bz - az);
-        if (L < 9) continue;
-        const tx = (bx - ax) / L, tz = (bz - az) / L;
-        for (const side of [-1, 1]) {
-          const nx = -tz * side, nz = tx * side;
-          let s = 3 + rnd() * 3;
-          while (s < L - 4) {
-            const f = (major ? 5 : 4.3) + rnd() * 2.8;
-            const depth = 11 + rnd() * 8;
-            const set = half + 2.5 + rnd() * 0.5;
-            if (s + f > L - 1) break;
-            const x0 = ax + tx * s + nx * set, z0 = az + tz * s + nz * set;
-            let free = true;
-            for (let u = 0; free && u <= 2; u++) {
-              for (let v = 0; v <= 5; v++) {
-                const px = x0 + tx * f * (u * 0.46 + 0.04) + nx * depth * (v / 5) * 0.98;
-                const pz = z0 + tz * f * (u * 0.46 + 0.04) + nz * depth * (v / 5) * 0.98;
-                if (occ.get(px, pz)) {
-                  free = false;
-                  break;
-                }
-              }
-            }
-            if (free) {
-              const h0 = terrain.getTerrainHeight(x0, z0);
-              const h1 = terrain.getTerrainHeight(x0 + tx * f, z0 + tz * f);
-              const h2 = terrain.getTerrainHeight(x0 + nx * depth, z0 + nz * depth);
-              const h3 = terrain.getTerrainHeight(x0 + tx * f + nx * depth, z0 + tz * f + nz * depth);
-              const mn = Math.min(h0, h1, h2, h3), mx = Math.max(h0, h1, h2, h3);
-              free = mn > 1.0 && mx < 16 && mx - mn < 3 && rnd() > 0.07;
-            }
-            if (free) {
-              const ring: Pt[] = [[x0, z0], [x0 + tx * f, z0 + tz * f], [x0 + tx * f + nx * depth, z0 + tz * f + nz * depth], [x0 + nx * depth, z0 + nz * depth]];
-              occ.fill([[x0 + nx, z0 + nz], [x0 + tx * f * 0.98 + nx, z0 + tz * f * 0.98 + nz], ring[2], ring[3]]);
-              const floors = major ? 2 + Math.floor(rnd() * 4.5) : 1 + Math.floor(rnd() * 3.6);
-              lots.push({ ring, height: 3.9 + (floors - 1) * 3.4 + 0.5, style: rnd() < (major ? 0.85 : 0.55) ? 'shophouse' : 'residential', seed: Math.floor(rnd() * 4294967295) });
-              if (lots.length >= cap) return lots;
-            }
-            s += free ? f + (rnd() < 0.12 ? 1.5 : 0.02) : 3;
-          }
+  private inWaterPolygon(x: number, z: number): boolean {
+    for (let i = 0; i < this.waterPolys.length; i++) {
+      const wp = this.waterPolys[i];
+      if (x < wp.x0 || x > wp.x1 || z < wp.z0 || z > wp.z1) continue;
+      if (!pointIn(x, z, wp.outer)) continue;
+      let inHole = false;
+      if (wp.holes) {
+        for (const hl of wp.holes) {
+          if (pointIn(x, z, hl)) { inHole = true; break; }
         }
       }
+      if (!inHole) return true;
     }
-    return lots;
+    return false;
+  }
+
+  private isExcluded(x: number, z: number): boolean {
+    for (let i = 0; i < HERO_EXCLUSIONS.length; i++) {
+      const e = HERO_EXCLUSIONS[i];
+      if (Math.hypot(x - e.x, z - e.z) <= e.r) return true;
+    }
+    for (let i = 0; i < HERO_OBBS.length; i++) {
+      if (inObb(x, z, HERO_OBBS[i])) return true;
+    }
+    for (let i = 0; i < this.runwaySegs.length; i++) {
+      const [x1, z1, x2, z2] = this.runwaySegs[i];
+      if (distToSeg(x, z, x1, z1, x2, z2) < 180) return true;
+    }
+    return false;
+  }
+
+  /** True when any part of a footprint sits in water, a hero landmark's grounds or a runway clearway */
+  private blocked(ring: Pt[]): boolean {
+    let cx = 0, cz = 0;
+    for (let i = 0; i < ring.length; i++) {
+      const [x, z] = ring[i], [nx, nz] = ring[(i + 1) % ring.length];
+      cx += x / ring.length;
+      cz += z / ring.length;
+      const mx = (x + nx) / 2, mz = (z + nz) / 2;
+      if (this.isExcluded(x, z) || this.inWaterPolygon(x, z) || this.inWaterPolygon(mx, mz)) return true;
+      if (Math.min(this.terrain.getTerrainHeight(x, z), this.terrain.getTerrainHeight(mx, mz)) < 0.1) return true;
+    }
+    return this.isExcluded(cx, cz) || this.inWaterPolygon(cx, cz) || this.terrain.getTerrainHeight(cx, cz) < 0.25;
+  }
+
+  // ---------------------------------------------------------------- planning
+
+  private static walk(cls: string): number {
+    return cls === 'service' || cls === 'footway' ? 0.8 : cls === 'residential' ? 1.7 : cls === 'tertiary' ? 2.4 : 3.4;
+  }
+
+  private markStreets(roads: RoadsData): void {
+    for (const r of roads.roads) {
+      const half = r.cls === 'runway' ? 185 : (r.width || 7) / 2 + BuildingSystem.walk(r.cls) - 0.3;
+      for (let i = 1; i < r.points.length; i++) this.occ.line(r.points[i - 1], r.points[i], half, r.cls === 'runway' ? 1 : 2);
+    }
+  }
+
+  /**
+   * OSM maps only part of Da Nang's housing. Rows of tube houses are laid along every street, then row behind row
+   * (reached by alleys, "kiệt") until each block is full, nearest the centre first.
+   */
+  private fillBlocks(real: Pt[][], landuse: LanduseData, roads: RoadsData): void {
+    const occ = this.occ;
+    for (const r of real) occ.fill(r, 1, 1);
+    for (const a of landuse.areas) if (a.kind !== 'residential' && a.kind !== 'commercial' && a.polygon.length >= 3) occ.fill(a.polygon);
+    for (const w of this.waterPolys) occ.fill(w.outer, 1, 3);
+    for (const e of HERO_EXCLUSIONS) occ.disc(e.x, e.z, e.r + 22);
+    for (const o of HERO_OBBS) occ.fill(obbCorners(o, 18));
+    for (const l of LANDMARKS) {
+      const [x, z] = latLonToWorld(l.spawnLat, l.spawnLon);
+      occ.disc(x, z, 16);
+    }
+
+    const cap = quality.level === 'high' ? 52000 : quality.level === 'medium' ? 28000 : 16000;
+    let n = 7;
+    const rnd = () => (n = (Math.imul(n, 1664525) + 1013904223) >>> 0) / 4294967296;
+    // Fill outwards from the places people visit
+    const hubs = LANDMARKS.filter((l) => l.id !== 'lady-buddha' && l.id !== 'airport').map((l) => latLonToWorld(l.lat, l.lon));
+    const lines = roads.roads
+      .filter((r) => !r.bridge && r.cls !== 'runway' && r.cls !== 'footway' && r.cls !== 'motorway' && r.points.length >= 2)
+      .map((r) => {
+        const m = r.points[r.points.length >> 1], at = [0];
+        for (let i = 1; i < r.points.length; i++) at.push(at[i - 1] + Math.hypot(r.points[i][0] - r.points[i - 1][0], r.points[i][1] - r.points[i - 1][1]));
+        return { r, at, len: at[at.length - 1], d: Math.min(...hubs.map(([x, z]) => Math.hypot(m[0] - x, m[1] - z))) + (r.cls === 'service' ? 250 : 0) };
+      })
+      .sort((a, b) => a.d - b.d);
+
+    const T = this.terrain;
+    const row = (l: (typeof lines)[number], k: number) => {
+      const { r, at, len } = l;
+      const major = r.cls !== 'residential' && r.cls !== 'service';
+      const set = (r.width || 7) / 2 + BuildingSystem.walk(r.cls) + 0.15 + k * 15.6;
+      const point = (s: number): Pt => {
+        let i = 1;
+        while (i < at.length - 1 && at[i] < s) i++;
+        const t = (s - at[i - 1]) / (at[i] - at[i - 1] || 1), a = r.points[i - 1], b = r.points[i];
+        return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+      };
+      for (const side of [-1, 1]) {
+        let s = 1;
+        // Neighbours share a building line and a rough height, so rows read as terraces
+        let depth0 = 12 + rnd() * 3;
+        while (s < len - 4) {
+          const wide = major && k === 0 && rnd() < 0.05;
+          const w = wide ? 9 + rnd() * 5 : k ? 4.6 + rnd() * 3.2 : 4 + rnd() * 1.8;
+          const p = point(s), q = point(Math.min(len, s + w));
+          const L = Math.hypot(q[0] - p[0], q[1] - p[1]);
+          if (L < w * 0.85) {
+            s += 2;
+            continue;
+          }
+          const tx = (q[0] - p[0]) / L, tz = (q[1] - p[1]) / L, ox = -tz * side, oz = tx * side;
+          const ax = p[0] + ox * set, az = p[1] + oz * set;
+          let depth = 0;
+          for (const d of wide ? [18, 14] : [depth0, 9.5, 7]) {
+            let free = true;
+            for (let v = 0.9; free && v < d; v += 1.7) for (let u = 0.5; u < w; u += Math.max(1.4, (w - 1) / 3)) if (occ.get(ax + tx * u + ox * v, az + tz * u + oz * v)) {
+              free = false;
+              break;
+            }
+            if (free) {
+              depth = d;
+              break;
+            }
+          }
+          if (!depth) {
+            s += 1.5;
+            continue;
+          }
+          s += w;
+          if (rnd() < 0.035) continue; // the odd vacant lot
+          const cx = ax + tx * w * 0.5 + ox * depth * 0.5, cz = az + tz * w * 0.5 + oz * depth * 0.5;
+          const ring: Pt[] = [[ax, az], [ax + tx * w, az + tz * w], [ax + tx * w + ox * depth, az + tz * w + oz * depth], [ax + ox * depth, az + oz * depth]];
+          let mn = Infinity, mx = -Infinity;
+          for (const [x, z] of ring) {
+            const h = T.getTerrainHeight(x, z);
+            mn = Math.min(mn, h);
+            mx = Math.max(mx, h);
+          }
+          if (mn < 1 || mx > 18 || mx - mn > 2.4) continue;
+          occ.fill(ring);
+          const seed = Math.floor(rnd() * 4096) / 4096;
+          if (wide) {
+            if (signedAreaXZ(ring) > 0) ring.reverse();
+            this.addTower(ring, LOBBY_H + TOWER_FLOOR * (4 + Math.floor(rnd() * 7)), 'hotel', seed, undefined, [-ox, -oz], false);
+          } else {
+            const f = k ? (rnd() < 0.42 ? 1 : 1 + Math.floor(rnd() * 3)) : major ? 2 + Math.floor(rnd() * rnd() * 5.2) : 1 + Math.floor(rnd() * 3.7);
+            this.addHouse(cx, cz, -ox, -oz, w, depth, f, seed, k === 0 && rnd() < (major ? 0.92 : r.cls === 'residential' ? 0.5 : 0.2), false);
+          }
+          this.infillCount++;
+          if (rnd() < 0.05) depth0 = 11.5 + rnd() * 3.5;
+          if (this.infillCount >= cap) return;
+        }
+      }
+    };
+    // Street fronts of a district first, then its interiors, working outwards
+    for (let band = 0; band < 9000 && this.infillCount < cap; band += 500) {
+      const near = lines.filter((l) => l.d >= band && l.d < band + 500);
+      for (let k = 0; k < 6; k++) for (const l of near) if (this.infillCount < cap && (k === 0 || l.r.cls !== 'service' || k < 3)) row(l, k);
+    }
+  }
+
+  // ---------------------------------------------------------------- small buildings
+
+  private addHouse(x: number, z: number, nx: number, nz: number, w: number, d: number, floors: number, seed: number, shop: boolean, passable: boolean): void {
+    const T = this.terrain, hx = (nz * w) / 2, hz = (-nx * w) / 2, fx = (nx * d) / 2, fz = (nz * d) / 2;
+    const ring: Pt[] = [[x + fx - hx, z + fz - hz], [x + fx + hx, z + fz + hz], [x - fx + hx, z - fz + hz], [x - fx - hx, z - fz - hz]];
+    let low = Infinity;
+    for (const p of ring) low = Math.min(low, T.getTerrainHeight(p[0], p[1]));
+    const y = Math.max(0.4, Math.min(T.getTerrainHeight(x + fx, z + fz) + 0.06, low + 1.4));
+    const r = (k: number) => hash(seed, 200 + k);
+    let roof: RoofKind = 0;
+    const p = r(1);
+    if (floors === 1) roof = p < 0.3 ? 1 : p < 0.86 ? 2 : 0;
+    else if (floors === 2) roof = p < 0.24 ? 1 : p < 0.5 ? 2 : p < 0.7 ? 3 : 0;
+    else roof = p < 0.1 ? 1 : p < 0.2 ? 2 : p < 0.5 ? 3 : 0;
+    const setback = floors > 2 && d > 9 && r(2) < 0.5 ? 2.2 + r(3) * 1.6 : 0;
+    const h = { x, z, y, nx, nz, w, d, floors, seed, shop, roof, setback, color: wallColor(seed) };
+    this.houses.add(h);
+    this.collision.add({ ring, base: -Infinity, top: houseTop(h) + (roof === 0 || roof === 3 ? PARAPET : 0), passable });
+    this.buildingCount++;
+  }
+
+  /** Distance to the street a wall looks onto; next to hero sites the side facing the site wins */
+  private frontScore(x: number, z: number, nx: number, nz: number): number {
+    for (const e of HERO_EXCLUSIONS) {
+      const d = Math.hypot(x + nx * 20 - e.x, z + nz * 20 - e.z);
+      if (d < e.r + 22) return d - 1000; // the side reaching closest to it wins
+    }
+    return this.occ.street(x, z, nx, nz);
+  }
+
+  /** A mapped building: long residential blocks are split into the row of tube houses they really are */
+  private addReal(ring: Pt[], height: number, rawStyle: BuildingStyle, seed: number, name: string | undefined, passable: boolean): void {
+    const style: BuildingStyle = rawStyle in STYLE_ID ? rawStyle : 'shophouse';
+    const area = Math.abs(signedAreaXZ(ring)), rect = minAreaRect(ring);
+    const homes = style === 'shophouse' || style === 'residential';
+    if (rect && homes && height <= 26 && area < 5000 && area / (4 * rect.a * rect.b) > 0.86 && rect.b > 1.4 && !(area > 520 && height > 15 && rect.b > 9)) {
+      const { cx, cz, ax, az, a, b } = rect;
+      // Which of the four sides looks onto a street?
+      const sides = [[-az, ax, a, b], [az, -ax, a, b], [ax, az, b, a], [-ax, -az, b, a]] as const; // normal, half frontage, half depth
+      const d = sides.map(([nx, nz, , hd]) => this.frontScore(cx + nx * hd, cz + nz * hd, nx, nz));
+      let best = 0;
+      for (let i = 1; i < 4; i++) if (d[i] < d[best] - 1.5 || (d[best] === Infinity && i === 2 && a / b > 1.6 && a < 14)) best = i;
+      const [nx, nz, hf, hd] = sides[best];
+      const back = hd > 9.5 && hf > 3 ? 2 : 1; // back-to-back rows
+      const n = Math.max(1, Math.round((2 * hf) / 4.7)), w = (2 * hf) / n, dep = (2 * hd) / back;
+      const F = Math.max(1, Math.round((height - GROUND_H) / FLOOR_H) + 1);
+      for (let j = 0; j < back; j++) {
+        const s = j ? -1 : 1;
+        for (let i = 0; i < n; i++) {
+          const sd = Math.floor(hash(seed, 300 + i * 2 + j) * 4096) / 4096, u = (i + 0.5) * w - hf, v = back === 2 ? (s * dep) / 2 : 0;
+          const f = Math.max(1, n > 1 ? Math.round(F + (hash(sd, 9) - 0.6) * 2.4) : F);
+          this.addHouse(cx + nz * u + nx * v, cz - nx * u + nz * v, nx * s, nz * s, w, dep, f, sd, style === 'shophouse' ? hash(sd, 10) < 0.85 : hash(sd, 10) < 0.3, passable);
+        }
+      }
+      return;
+    }
+    if (style === 'hotel' || style === 'commercial' || (homes && (height > 15 || area > 500))) this.addTower(ring, height, style, seed, name, null, passable);
+    else this.addPlain(ring, rect, height, style, seed, passable);
+    this.buildingCount++;
+  }
+
+  /** Odd-shaped houses, civic, industrial and religious buildings: footprint walls under a pitched or flat roof */
+  private addPlain(ring: Pt[], rect: MinRect | null, height: number, style: BuildingStyle, seed: number, passable: boolean): void {
+    const homes = style === 'shophouse' || style === 'residential';
+    const { base, foot, cx, cz } = this.ground(ring);
+    const c = this.chunkFor(cx, cz), area = Math.abs(signedAreaXZ(ring));
+    const pal = STYLE_WALL_PALETTES[style];
+    const wall = pal ? new THREE.Color(pal[Math.floor(seed * pal.length)]).multiplyScalar(0.8) : new THREE.Color(wallColor(seed));
+    const topY = base + height;
+    const chance = style === 'religious' || style === 'industrial' ? 1 : style === 'civic' ? 0.6 : 0.5;
+    const pitched = !!rect && area / Math.max(1, 4 * rect.a * rect.b) >= 0.72 && area < (style === 'industrial' ? 6000 : 900) && height < 18 && rect.b >= 1.7 && hash(seed, 1) < chance;
+    const par = pitched ? 0 : 0.95, H = height + par;
+    const facing = (p: Pt, q: Pt): boolean => {
+      const l = Math.hypot(q[0] - p[0], q[1] - p[1]) || 1;
+      return l > 2.4 && this.occ.street((p[0] + q[0]) / 2, (p[1] + q[1]) / 2, -(q[1] - p[1]) / l, (q[0] - p[0]) / l) < 16;
+    };
+    // Set well back from any street: the longest wall is the front
+    const anyFront = homes && ring.some((p, i) => facing(p, ring[(i + 1) % ring.length]));
+    const longest = Math.max(...ring.map((p, i) => Math.hypot(ring[(i + 1) % ring.length][0] - p[0], ring[(i + 1) % ring.length][1] - p[1])));
+    for (let i = 0; i < ring.length; i++) {
+      const p = ring[i], q = ring[(i + 1) % ring.length], l = Math.hypot(q[0] - p[0], q[1] - p[1]);
+      if (l < 0.2) continue;
+      const street = homes && (anyFront ? facing(p, q) : l > longest * 0.7);
+      this.wall(c.wall, p, q, base, topY + par, foot, homes ? (street ? (style === 'shophouse' ? 10 : 14) : 12) : STYLE_ID[style], seed, wall, H);
+    }
+    if (pitched) this.pitchedRoof(c, rect!, topY, style, Math.floor(seed * 4294967295), wall, seed);
+    else {
+      this.deck(c, ring, topY, seed);
+      this.parapet(c, ring, topY, par, wall, seed);
+    }
+    if (style === 'civic' || style === 'religious') {
+      const trim = new THREE.Color(0.86, 0.83, 0.74);
+      this.band(c.trim, ring, topY + par - 0.3, 0.3, 0.32, trim);
+      if (height > 7) this.band(c.trim, ring, base + 4.2, 0.22, 0.2, trim);
+    }
+    this.collision.add({ ring, base: -Infinity, top: topY + par, passable });
+  }
+
+  // ---------------------------------------------------------------- towers
+
+  /**
+   * Hotels, offices and apartment blocks, composed top-down like a split grammar: podium / shaft / setback / crown,
+   * then each shaft wall into glass, balcony or masonry strips, then storeys.
+   */
+  private addTower(ring: Pt[], height: number, style: BuildingStyle, seed: number, name: string | undefined, street: Pt | null, passable: boolean): void {
+    const r = (k: number) => hash(seed, k);
+    const known = name ? KNOWN.find(([re]) => re.test(name))?.[1] : undefined;
+    if (known?.height) height = known.height;
+    const { base, foot, cx, cz } = this.ground(ring);
+    const c = this.chunkFor(cx, cz), area = Math.abs(signedAreaXZ(ring));
+    const seaside = cx > 1500;
+    const pick = r(1);
+    const arch = known?.arch ?? (style === 'commercial' ? (pick < 0.6 ? GLASS : pick < 0.8 ? FINS : PUNCHED)
+      : style !== 'hotel' ? (pick < 0.45 ? PUNCHED : pick < 0.75 ? BALCONY : LOGGIA)
+      : seaside ? (pick < 0.36 ? BALCONY : pick < 0.54 ? PUNCHED : pick < 0.70 ? LOGGIA : pick < 0.86 ? GLASS : FINS)
+      : pick < 0.22 ? BALCONY : pick < 0.5 ? PUNCHED : pick < 0.62 ? LOGGIA : pick < 0.86 ? GLASS : FINS);
+    const wall = new THREE.Color(known?.wall ?? (arch === GLASS ? ['#dfe6ea', '#c3ccd2', '#f4f4f2', '#a9b6be'][Math.floor(r(2) * 4)] : TOWER_WALLS[Math.floor(r(2) * TOWER_WALLS.length)])).multiplyScalar(0.84);
+    const accent = r(3) < 0.55 ? wall : new THREE.Color(TOWER_ACCENTS[Math.floor(r(4) * TOWER_ACCENTS.length)]);
+    const trim = wall.clone().lerp(new THREE.Color(0.86, 0.85, 0.82), 0.6);
+    const floors = Math.max(0, Math.round((height - LOBBY_H) / TOWER_FLOOR));
+
+    // Podium keeps the mapped footprint; the shaft steps in from it
+    let shaft = ring, podFloors = 0;
+    if (!street && floors > 9 && area > 650) {
+      const s = safeInset(ring, 2.2 + r(5) * 2.4);
+      if (s) {
+        shaft = s;
+        podFloors = 1 + Math.floor(r(6) * 3);
+      }
+    }
+    const round = known?.round ?? (area > 450 && floors > 7 && r(7) < 0.3 ? 3 + r(8) * 4 : 0);
+    if (round && shaft.length < 9) shaft = roundCorners(shaft, round);
+
+    const podTop = base + LOBBY_H + podFloors * TOWER_FLOOR;
+    for (let i = 0; i < ring.length; i++) {
+      const p = ring[i], q = ring[(i + 1) % ring.length], l = Math.hypot(q[0] - p[0], q[1] - p[1]);
+      if (l < 0.2) continue;
+      const lobby = !street || (-(q[1] - p[1]) * street[0] + (q[0] - p[0]) * street[1]) / l > 0.7;
+      this.wall(c.wall, p, q, base, podTop + (podFloors ? 1 : 0), foot, lobby ? PODIUM : PLAIN, seed, podFloors ? accent : wall, podTop - base);
+    }
+    if (podFloors) {
+      this.deck(c, ring, podTop, seed);
+      this.parapet(c, ring, podTop, 1, wall, seed);
+      this.band(c.trim, ring, base + LOBBY_H - 0.35, 0.35, 0.55, trim);
+    } else if (floors) this.band(c.trim, ring, base + LOBBY_H - 0.2, 0.3, 0.7, trim);
+
+    // Shaft, sometimes with a slimmer top section
+    const up = Math.max(0, floors - podFloors);
+    let y = podTop;
+    const tiers: [Pt[], number][] = [];
+    const slim = up > 16 && r(9) < 0.4 ? safeInset(shaft, 2.6) : null;
+    if (slim) {
+      const t = Math.floor(up * (0.12 + r(10) * 0.2));
+      tiers.push([shaft, up - t], [slim, t]);
+    } else if (up) tiers.push([shaft, up]);
+    for (const [outline, n] of tiers) {
+      const top = y + n * TOWER_FLOOR;
+      this.shaft(c, outline, y, n, arch, seed, wall, accent, trim, street);
+      this.deck(c, outline, top, seed);
+      for (let i = 0; i < outline.length; i++) this.wall(c.wall, outline[i], outline[(i + 1) % outline.length], top, top + 1.3, top, PLAIN, seed, arch === GLASS ? accent : wall, 1.3);
+      this.parapet(c, outline, top, 1.3, wall, seed);
+      y = top;
+    }
+    const last = tiers.length ? tiers[tiers.length - 1][0] : ring;
+    this.crown(c, last, y, height, style, seed, wall, trim, name, known, street);
+    this.collision.add({ ring, base: -Infinity, top: tiers.length && shaft !== ring ? podTop + 1 : y + 1.3, passable });
+    if (tiers.length && shaft !== ring) this.collision.add({ ring: shaft, base: -Infinity, top: y + 1.3, passable });
+
+    if (height > 38) {
+      const led = known?.led ?? (r(11) < (seaside ? 0.4 : 0.5) ? Math.floor(r(12) * LED_COLORS.length) : -1);
+      if (led >= 0) {
+        const col = new THREE.Color(...LED_COLORS[led]);
+        const y0 = podTop + 1, h = y - y0 + 1.3;
+        for (let i = 0; i < shaft.length; i++) {
+          const p = shaft[i], q = shaft[(i + 1) % shaft.length], l = Math.hypot(q[0] - p[0], q[1] - p[1]);
+          if (l < 7) continue;
+          const nx = -(q[1] - p[1]) / l, nz = (q[0] - p[0]) / l;
+          for (const e of [p, q]) this.quadBox(this.ledBucket, [e[0] + nx * 0.12, e[1] + nz * 0.12], nx, nz, 0.2, y0, slim ? tiers[0][1] * TOWER_FLOOR : h, 0.2, col);
+        }
+        this.band(this.ledBucket, last, y + 1.05, 0.22, 0.1, col);
+      }
+    }
+    if (height > 55) this.beacons.push(last[0][0], y + 3, last[0][1]);
+    this.towerCount++;
+  }
+
+  /** One storey-stacked section: splits every wall into strips and adds the relief its archetype calls for */
+  private shaft(c: Chunk, ring: Pt[], y0: number, floors: number, arch: number, seed: number, wall: THREE.Color, accent: THREE.Color, trim: THREE.Color, street: Pt | null): void {
+    const r = (k: number) => hash(seed, k), H = floors * TOWER_FLOOR;
+    const edges = ring.map((p, i) => {
+      const q = ring[(i + 1) % ring.length], l = Math.hypot(q[0] - p[0], q[1] - p[1]) || 1;
+      return { p, l, tx: (q[0] - p[0]) / l, tz: (q[1] - p[1]) / l };
+    });
+    const longest = Math.max(...edges.map((e) => e.l));
+    const pattern = arch === GLASS || arch === FINS ? 0 : Math.floor(r(20) * 4); // 1 glass corners, 2 glass spine, 3 plain ends
+    const gables = r(21) < 0.55 && arch !== GLASS;
+    // Rooms go where the view is: the sea, the river or the street, never a blank gable
+    const view = (e: (typeof edges)[number]) => (e.p[0] > 1500 && -e.tz > 0.55) || this.occ.street(e.p[0] + e.tx * e.l * 0.5, e.p[1] + e.tz * e.l * 0.5, -e.tz, e.tx) < 14;
+    for (const e of edges) {
+      const nx = -e.tz, nz = e.tx;
+      const strips: [number, number][] = [];
+      if (street) strips.push([nx * street[0] + nz * street[1] > 0.7 ? arch : nx * street[0] + nz * street[1] < -0.7 ? PUNCHED : e.l > 9 ? GABLE : PLAIN, e.l]);
+      else if (e.l < 6.5) strips.push([arch === PUNCHED || arch === LOGGIA ? (pattern === 1 ? GLASS : PLAIN) : arch === BALCONY ? GLASS : arch, e.l]);
+      else if (gables && !view(e) && e.l < longest * 0.72 && e.l > 9 && ring.length < 14) strips.push([GABLE, e.l]);
+      else if (pattern === 1 && e.l > 15) strips.push([GLASS, 4.5], [arch, e.l - 9], [GLASS, 4.5]);
+      else if (pattern === 2 && e.l > 19) strips.push([arch, (e.l - 6) / 2], [GLASS, 6], [arch, (e.l - 6) / 2]);
+      else if (pattern === 3 && e.l > 12) strips.push([PLAIN, 1.6], [arch, e.l - 3.2], [PLAIN, 1.6]);
+      else strips.push([arch, e.l]);
+      let s = 0;
+      for (const [code, len] of strips) {
+        const at = (u: number): Pt => [e.p[0] + e.tx * (s + u), e.p[1] + e.tz * (s + u)];
+        this.wall(c.wall, at(0), at(len), y0, y0 + H, y0, code, seed, code === PLAIN || code === GABLE ? accent : wall, H);
+        const slab = (y: number, h: number, d: number) => this.slab(c.trim, at(0), at(len), nx, nz, y, h, d, trim);
+        if (code === BALCONY && len > 4) {
+          const d = 1.15 + r(22) * 0.5;
+          const wavy = r(23) < 0.35; // alternate storeys push out further
+          for (let f = 0; f < floors; f++) {
+            const dd = wavy && f % 2 ? d * 0.6 : d, y = y0 + f * TOWER_FLOOR;
+            slab(y - 0.1, r(24) < 0.4 ? 0.5 : 0.2, dd);
+            const a = at(0), b = at(len), ox = nx * (dd - 0.05), oz = nz * (dd - 0.05);
+            this.quad(c.glass, [a[0] + ox, y + 0.1, a[1] + oz, b[0] + ox, y + 0.1, b[1] + oz, b[0] + ox, y + 1.12, b[1] + oz, a[0] + ox, y + 1.12, a[1] + oz], [nx, 0, nz], [0, 0, 1, 0, 1, 1, 0, 1], this.glassTint);
+          }
+          const n = Math.max(1, Math.round(len / 7.8));
+          for (let i = 0; i <= n; i++) this.quadBox(c.trim, at(0.1 + (len - 0.2) * (i / n)), nx, nz, 0.2, y0, H, d * (wavy ? 0.6 : 1), trim);
+        } else if (code === FINS) {
+          const n = Math.max(1, Math.round(len / 3));
+          for (let i = 0; i <= n; i++) this.quadBox(c.trim, at((len * i) / n), nx, nz, 0.18, y0, H, 0.55, trim);
+        } else if (code === LOGGIA) {
+          const n = Math.max(1, Math.round(len / 3.3));
+          for (let i = 0; i <= n; i++) this.quadBox(c.trim, at((len * i) / n), nx, nz, 0.34, y0, H, 0.35, trim);
+          for (let f = 0; f <= floors; f++) slab(y0 + f * TOWER_FLOOR - 0.12, 0.3, 0.35);
+        } else if (code === PUNCHED && r(25) < 0.5) {
+          for (let f = 0; f <= floors; f += 1) slab(y0 + f * TOWER_FLOOR - 0.05, 0.22, 0.3);
+        }
+        s += len;
+      }
+    }
+  }
+  private readonly glassTint = new THREE.Color(0.32, 0.55, 0.62);
+
+  /** Rooftop: plant room, frame or screen, pool deck, and the hotel's name in lights */
+  private crown(c: Chunk, ring: Pt[], y: number, height: number, style: BuildingStyle, seed: number, wall: THREE.Color, trim: THREE.Color, name: string | undefined, known: TowerLook | undefined, street: Pt | null): void {
+    const rect = minAreaRect(ring);
+    if (!rect || rect.b < 3) return;
+    const r = (k: number) => hash(seed, 40 + k);
+    const { cx, cz, ax, az, a, b } = rect;
+    const at = (u: number, v: number): Pt => [cx + ax * u - az * v, cz + az * u + ax * v];
+    const kind = known?.crown ?? (height < 20 ? 0 : Math.floor(r(0) * 4)); // 0 plain, 1 open frame, 2 pool deck, 3 raised screen
+    const dir = r(1) < 0.5 ? 1 : -1;
+    const hh = height > 28 ? 4.2 : 2.8, cw = a * (0.5 + r(2) * 0.4), cd = b * 0.8;
+    const pc = at(kind === 2 ? -dir * a * 0.45 : 0, 0);
+    const grey = wall.clone().multiplyScalar(0.92);
+    this.box(c.wall, pc[0], y, pc[1], cw, hh, cd, ax, az, grey, seed);
+    this.box(c.trim, pc[0], y + hh, pc[1], cw + 1, 0.3, cd + 1, ax, az, trim);
+    if (height > 45) this.box(c.wall, pc[0], y + hh + 0.3, pc[1], cw * 0.5, 2.6, cd * 0.55, ax, az, grey, seed);
+    for (let i = 0; i < Math.min(5, Math.floor((a * b) / 40)); i++) {
+      const p = at((r(3 + i) - 0.5) * a * 1.4, (i % 2 ? 1 : -1) * b * 0.68);
+      if (pointIn(p[0], p[1], ring)) this.box(c.trim, p[0], y, p[1], 1.9, 1.4, 1.1, ax, az, new THREE.Color(0.5, 0.52, 0.53));
+    }
+    const inner = inset(ring, 0.5);
+    if (kind === 1 && ring.length < 12) {
+      const hf = 4.5 + r(10) * 2;
+      for (let i = 0; i < inner.length; i++) {
+        const p = inner[i], q = inner[(i + 1) % inner.length], l = Math.hypot(q[0] - p[0], q[1] - p[1]);
+        if (l < 2) continue;
+        const tx = (q[0] - p[0]) / l, tz = (q[1] - p[1]) / l, n = Math.max(1, Math.round(l / 6));
+        for (let k = 0; k < n; k++) this.box(c.trim, p[0] + (tx * l * k) / n, y, p[1] + (tz * l * k) / n, 0.45, hf, 0.45, tx, tz, trim);
+        this.box(c.trim, (p[0] + q[0]) / 2, y + hf, (p[1] + q[1]) / 2, l + 0.45, 0.6, 0.5, tx, tz, trim);
+      }
+    } else if (kind === 2 && b > 5) {
+      const pw = Math.min(a * 0.75, 16), pd = Math.min(b * 0.9, 7), p = at(dir * a * 0.45, b * 0.3);
+      this.box(c.trim, p[0], y, p[1], pw + 2.4, 1.0, pd + 2.4, ax, az, new THREE.Color(0.55, 0.40, 0.27));
+      this.box(this.ledBucket, p[0], y + 0.9, p[1], pw, 0.16, pd, ax, az, new THREE.Color(0.10, 0.52, 0.66));
+      for (let i = 0; i < 4; i++) {
+        const q = at(dir * a * 0.45 + (i - 1.5) * (pw / 4), b * 0.3 - pd / 2 - 0.9);
+        this.box(c.trim, q[0], y + 1, q[1], 0.07, 2.1, 0.07, ax, az, trim);
+        this.box(c.trim, q[0], y + 3.1, q[1], 2, 0.12, 2, ax, az, i % 2 ? trim : new THREE.Color(0.8, 0.45, 0.2));
+      }
+    } else if (kind === 3) {
+      // A tall screen wall stepping up along one long side
+      for (let i = 0; i < 3; i++) {
+        const p = at(dir * a * (-0.6 + i * 0.6), b - 0.45);
+        this.box(c.wall, p[0], y, p[1], a * 0.62, 3.5 + i * (1.6 + height * 0.015), 0.5, ax, az, wall, seed);
+      }
+    }
+
+    // Name board on the long sides
+    if (style !== 'hotel' && !(name && style === 'commercial')) return;
+    const label = (name ?? (r(11) < 0.5 ? HOTEL_NAMES[Math.floor(r(12) * HOTEL_NAMES.length)] : '')).trim().replace(/\s+/g, ' ');
+    const slot = this.namedAtlas.index.get(label);
+    if (slot === undefined) return;
+    const { cols, rows } = this.namedAtlas, ci = slot % cols, ri = Math.floor(slot / cols);
+    const uv = [(ci + 0.01) / cols, 1 - (ri + 0.96) / rows, (ci + 0.99) / cols, 1 - (ri + 0.04) / rows];
+    const faces: [number, number, number, number][] = street ? [[street[0], street[1], Math.min(a, b), 0]] : [[-az, ax, a, b], [az, -ax, a, b]];
+    for (const [nx, nz, half, off] of faces) {
+      const o = street ? (Math.abs(nx * ax + nz * az) > 0.7 ? a : b) : off;
+      const sw = Math.min(half * 1.5, 7 + height * 0.09), sh = sw * 0.25, y0 = y + 0.2 + (kind === 1 ? 3 : 0);
+      const mx = cx + nx * (o + 0.25), mz = cz + nz * (o + 0.25), tx = nz, tz = -nx;
+      const p = [mx - (tx * sw) / 2, mz - (tz * sw) / 2], q = [mx + (tx * sw) / 2, mz + (tz * sw) / 2];
+      this.quad(this.namedBucket, [p[0], y0, p[1], q[0], y0, q[1], q[0], y0 + sh, q[1], p[0], y0 + sh, p[1]], [nx, 0, nz], [uv[0], uv[1], uv[2], uv[1], uv[2], uv[3], uv[0], uv[3]], this.white);
+    }
+  }
+  private readonly white = new THREE.Color(1, 1, 1);
+
+  // ---------------------------------------------------------------- primitives
+
+  private ground(ring: Pt[]): { base: number; foot: number; cx: number; cz: number } {
+    let cx = 0, cz = 0, low = Infinity;
+    for (const [x, z] of ring) {
+      cx += x / ring.length;
+      cz += z / ring.length;
+      low = Math.min(low, this.terrain.getTerrainHeight(x, z));
+    }
+    const mid = this.terrain.getTerrainHeight(cx, cz);
+    return { base: Math.max(0.4, Math.min(mid, low + 1.2)), foot: Math.min(low, mid) - 2, cx, cz };
   }
 
   private chunkFor(x: number, z: number): Chunk {
-    const key = `${Math.floor(x / this.chunkSize)},${Math.floor(z / this.chunkSize)}`;
+    const key = `${Math.floor(x / CHUNK)},${Math.floor(z / CHUNK)}`;
     let c = this.chunks.get(key);
-    if (!c) {
-      c = {
-        wall: newBucket(),
-        flat: newBucket(),
-        tile: newBucket(),
-        metal: newBucket(),
-        prop: newBucket(),
-        trim: newBucket(),
-        glass: newBucket(),
-        rail: newBucket(),
-        blade: newBucket(),
-      };
-      this.chunks.set(key, c);
-    }
+    if (!c) this.chunks.set(key, (c = { wall: newBucket(), flat: newBucket(), tile: newBucket(), metal: newBucket(), trim: newBucket(), glass: newBucket() }));
     return c;
+  }
+
+  /** Facade quad from p to q; uv measured in metres from `base`, H is the height the shader divides into storeys */
+  private wall(b: Bucket, p: Pt, q: Pt, base: number, top: number, foot: number, style: number, seed: number, c: THREE.Color, H: number): void {
+    const l = Math.hypot(q[0] - p[0], q[1] - p[1]);
+    if (l < 0.1) return;
+    this.quad(b, [p[0], foot, p[1], q[0], foot, q[1], q[0], top, q[1], p[0], top, p[1]], [-(q[1] - p[1]) / l, 0, (q[0] - p[0]) / l], [0, foot - base, l, foot - base, l, top - base, 0, top - base], c, [style, seed, l, H]);
+  }
+
+  /** Projecting ledge along p-q: top, underside, face and ends */
+  private slab(b: Bucket, p: Pt, q: Pt, nx: number, nz: number, y: number, h: number, d: number, c: THREE.Color): void {
+    const ox = nx * d, oz = nz * d, l = Math.hypot(q[0] - p[0], q[1] - p[1]) || 1, tx = (q[0] - p[0]) / l, tz = (q[1] - p[1]) / l;
+    const P = [p[0] + ox, p[1] + oz], Q = [q[0] + ox, q[1] + oz], y1 = y + h;
+    this.quad(b, [P[0], y, P[1], Q[0], y, Q[1], Q[0], y1, Q[1], P[0], y1, P[1]], [nx, 0, nz], [0, 0, l / 3, 0, l / 3, 0.1, 0, 0.1], c);
+    this.quad(b, [P[0], y1, P[1], Q[0], y1, Q[1], q[0], y1, q[1], p[0], y1, p[1]], [0, 1, 0], [0, 0, l / 3, 0, l / 3, 0.4, 0, 0.4], c);
+    this.quad(b, [p[0], y, p[1], q[0], y, q[1], Q[0], y, Q[1], P[0], y, P[1]], [0, -1, 0], [0, 0, l / 3, 0, l / 3, 0.4, 0, 0.4], c);
+    if (d < 0.6) return;
+    this.quad(b, [Q[0], y, Q[1], q[0], y, q[1], q[0], y1, q[1], Q[0], y1, Q[1]], [tx, 0, tz], [0, 0, 0.4, 0, 0.4, 0.1, 0, 0.1], c);
+    this.quad(b, [p[0], y, p[1], P[0], y, P[1], P[0], y1, P[1], p[0], y1, p[1]], [-tx, 0, -tz], [0, 0, 0.4, 0, 0.4, 0.1, 0, 0.1], c);
+  }
+
+  /** Vertical blade standing proud of a wall at point p */
+  private quadBox(b: Bucket, p: Pt, nx: number, nz: number, w: number, y: number, h: number, d: number, c: THREE.Color): void {
+    const tx = nz, tz = -nx, hw = w / 2, ox = nx * d, oz = nz * d, v = h / 3;
+    const A = [p[0] - tx * hw, p[1] - tz * hw], B = [p[0] + tx * hw, p[1] + tz * hw];
+    this.quad(b, [A[0] + ox, y, A[1] + oz, B[0] + ox, y, B[1] + oz, B[0] + ox, y + h, B[1] + oz, A[0] + ox, y + h, A[1] + oz], [nx, 0, nz], [0, 0, 0.1, 0, 0.1, v, 0, v], c);
+    this.quad(b, [B[0] + ox, y, B[1] + oz, B[0], y, B[1], B[0], y + h, B[1], B[0] + ox, y + h, B[1] + oz], [tx, 0, tz], [0, 0, 0.2, 0, 0.2, v, 0, v], c);
+    this.quad(b, [A[0], y, A[1], A[0] + ox, y, A[1] + oz, A[0] + ox, y + h, A[1] + oz, A[0], y + h, A[1]], [-tx, 0, -tz], [0, 0, 0.2, 0, 0.2, v, 0, v], c);
+  }
+
+  /** Continuous ledge around a whole outline */
+  private band(b: Bucket, ring: Pt[], y: number, h: number, d: number, c: THREE.Color): void {
+    const out = inset(ring, -d), y1 = y + h;
+    for (let i = 0; i < ring.length; i++) {
+      const j = (i + 1) % ring.length, p = ring[i], q = ring[j], P = out[i], Q = out[j], l = Math.hypot(q[0] - p[0], q[1] - p[1]);
+      if (l < 0.2) continue;
+      const nx = -(q[1] - p[1]) / l, nz = (q[0] - p[0]) / l;
+      this.quad(b, [P[0], y, P[1], Q[0], y, Q[1], Q[0], y1, Q[1], P[0], y1, P[1]], [nx, 0, nz], [0, 0, l / 3, 0, l / 3, 0.1, 0, 0.1], c);
+      this.quad(b, [P[0], y1, P[1], Q[0], y1, Q[1], q[0], y1, q[1], p[0], y1, p[1]], [0, 1, 0], [0, 0, l / 3, 0, l / 3, 0.2, 0, 0.2], c);
+      this.quad(b, [p[0], y, p[1], q[0], y, q[1], Q[0], y, Q[1], P[0], y, P[1]], [0, -1, 0], [0, 0, l / 3, 0, l / 3, 0.2, 0, 0.2], c);
+    }
+  }
+
+  private deck(c: Chunk, ring: Pt[], y: number, seed: number): void {
+    const f = c.flat, v = f.pos.length / 3, k = 0.95 + seed * 0.7;
+    for (const [x, z] of ring) {
+      f.pos.push(x, y, z);
+      f.norm.push(0, 1, 0);
+      f.uv.push(x / 4, z / 4);
+      f.col.push(k * 1.04, k, k * 0.95);
+    }
+    for (const [a, b, d] of THREE.ShapeUtils.triangulateShape(ring.map(([x, z]) => new THREE.Vector2(x, -z)), [])) {
+      const ny = (ring[b][1] - ring[a][1]) * (ring[d][0] - ring[a][0]) - (ring[b][0] - ring[a][0]) * (ring[d][1] - ring[a][1]);
+      if (ny >= 0) f.idx.push(v + a, v + b, v + d);
+      else f.idx.push(v + a, v + d, v + b);
+    }
+  }
+
+  /** Inner face and coping of a roof parapet whose outer face is already part of the wall */
+  private parapet(c: Chunk, ring: Pt[], y: number, h: number, col: THREE.Color, seed: number): void {
+    const inner = inset(ring, 0.24), yt = y + h;
+    for (let i = 0; i < ring.length; i++) {
+      const j = (i + 1) % ring.length, p = inner[i], q = inner[j], P = ring[i], Q = ring[j], l = Math.hypot(q[0] - p[0], q[1] - p[1]);
+      if (l < 0.3) continue;
+      this.quad(c.wall, [q[0], y, q[1], p[0], y, p[1], p[0], yt, p[1], q[0], yt, q[1]], [(q[1] - p[1]) / l, 0, -(q[0] - p[0]) / l], [0, 2, l, 2, l, 2 + h, 0, 2 + h], col, [PLAIN, seed, l, 50]);
+      this.quad(c.wall, [P[0], yt, P[1], Q[0], yt, Q[1], q[0], yt, q[1], p[0], yt, p[1]], [0, 1, 0], [0, 6, l, 6, l, 6.2, 0, 6.2], col, [PLAIN, seed, l, 50]);
+    }
   }
 
   private quad(b: Bucket, p: number[], n: [number, number, number], uv: number[], c: THREE.Color, extra?: [number, number, number, number]): void {
@@ -597,202 +1029,9 @@ export class BuildingSystem {
       const p = r[i], q = r[(i + 1) % 4];
       const dx = q[0] - p[0], dz = q[1] - p[1];
       const l = Math.hypot(dx, dz) || 1;
-      this.quad(b, [p[0], y, p[1], q[0], y, q[1], q[0], y + sy, q[1], p[0], y + sy, p[1]], [-dz / l, 0, dx / l], [0, 0, l, 0, l, sy, 0, sy], c, seed === undefined ? undefined : [0, seed, 1.0, 50]);
+      this.quad(b, [p[0], y, p[1], q[0], y, q[1], q[0], y + sy, q[1], p[0], y + sy, p[1]], [-dz / l, 0, dx / l], [0, 0, l, 0, l, sy, 0, sy], c, seed === undefined ? undefined : [PLAIN, seed, 9, 50]);
     }
-    this.quad(b, [r[0][0], y + sy, r[0][1], r[1][0], y + sy, r[1][1], r[2][0], y + sy, r[2][1], r[3][0], y + sy, r[3][1]], [0, 1, 0], [0, 0, sx, 0, sx, sz, 0, sz], c, seed === undefined ? undefined : [0, seed, 1.0, 50]);
-  }
-
-  /** Detailed Sơn Hà / Inox Vietnamese rooftop stainless-steel horizontal water tank on compact steel cradle */
-  private tank(b: Bucket, x: number, y: number, z: number, ax: number, az: number, steel: THREE.Color): void {
-    const R = 0.62, L = 1.92, n = 8;
-    const bx = -az, bz = ax;
-    const standH = 0.88;
-    const cy = y + standH + R;
-    const ribDark = steel.clone().multiplyScalar(0.84);
-    for (let i = 0; i < n; i++) {
-      const a0 = (i / n) * Math.PI * 2, a1 = ((i + 1) / n) * Math.PI * 2;
-      const v = b.pos.length / 3;
-      for (const [a, s] of [[a0, -1], [a0, 1], [a1, 1], [a1, -1]] as Pt[]) {
-        const u = Math.cos(a) * R, w = Math.sin(a) * R;
-        b.pos.push(x + bx * u + ax * s * L * 0.5, cy + w, z + bz * u + az * s * L * 0.5);
-        b.norm.push(bx * Math.cos(a), Math.sin(a), bz * Math.cos(a));
-        b.uv.push(0, 0);
-        b.col.push(steel.r, steel.g, steel.b);
-      }
-      b.idx.push(v, v + 2, v + 1, v, v + 3, v + 2);
-      for (const s of [-1, 1]) {
-        const e = b.pos.length / 3;
-        for (const [r, a] of [[0, 0], [R, a0], [R, a1]] as Pt[]) {
-          b.pos.push(
-            x + bx * Math.cos(a) * r + ax * s * (L * 0.5 + (r ? 0 : 0.22)),
-            cy + Math.sin(a) * r,
-            z + bz * Math.cos(a) * r + az * s * (L * 0.5 + (r ? 0 : 0.22))
-          );
-          b.norm.push(ax * s, 0, az * s);
-          b.uv.push(0, 0);
-          b.col.push(ribDark.r, ribDark.g, ribDark.b);
-        }
-        if (s > 0) b.idx.push(e, e + 2, e + 1);
-        else b.idx.push(e, e + 1, e + 2);
-      }
-    }
-    // Lightweight 4-legged stainless steel cradle (8-sided tank + 4 legs = ~65 tris instead of ~170!)
-    const legCol = new THREE.Color(0.45, 0.46, 0.48);
-    for (const sl of [-0.70, 0.70]) {
-      for (const sw of [-0.40, 0.40]) {
-        this.box(b, x + ax * sl + bx * sw, y, z + az * sl + bz * sw, 0.08, standH + 0.14, 0.08, ax, az, legCol);
-      }
-    }
-  }
-
-  private inWaterPolygon(x: number, z: number): boolean {
-    for (let i = 0; i < this.waterPolys.length; i++) {
-      const wp = this.waterPolys[i];
-      if (x < wp.x0 || x > wp.x1 || z < wp.z0 || z > wp.z1) continue;
-      if (!pointIn(x, z, wp.outer)) continue;
-      let inHole = false;
-      if (wp.holes) {
-        for (const hl of wp.holes) {
-          if (pointIn(x, z, hl)) { inHole = true; break; }
-        }
-      }
-      if (!inHole) return true;
-    }
-    return false;
-  }
-
-  private isExcluded(x: number, z: number): boolean {
-    for (let i = 0; i < HERO_EXCLUSIONS.length; i++) {
-      const e = HERO_EXCLUSIONS[i];
-      if (Math.hypot(x - e.x, z - e.z) <= e.r) return true;
-    }
-    for (let i = 0; i < HERO_OBBS.length; i++) {
-      if (inObb(x, z, HERO_OBBS[i])) return true;
-    }
-    for (let i = 0; i < this.runwaySegs.length; i++) {
-      const [x1, z1, x2, z2] = this.runwaySegs[i];
-      if (distToSeg(x, z, x1, z1, x2, z2) < 180) return true;
-    }
-    return false;
-  }
-
-  private addBuilding(terrain: TerrainSystem, lot: Lot, override: THREE.Color | null, passable = false): number | null {
-    let { ring } = lot;
-    const { style, seed, height, name } = lot;
-    let cx = 0, cz = 0, minH = Infinity;
-    for (let i = 0; i < ring.length; i++) {
-      const [x, z] = ring[i];
-      const [nx, nz] = ring[(i + 1) % ring.length];
-      cx += x / ring.length;
-      cz += z / ring.length;
-      const hv = terrain.getTerrainHeight(x, z);
-      const hm = terrain.getTerrainHeight((x + nx) * 0.5, (z + nz) * 0.5);
-      minH = Math.min(minH, hv, hm);
-      // Reject if ANY corner or edge midpoint sits inside excluded airport/landmark/runway zone or water polygon
-      if (this.waterPolys.length && (this.inWaterPolygon(x, z) || this.inWaterPolygon((x + nx) * 0.5, (z + nz) * 0.5))) {
-        return null;
-      }
-      if (this.isExcluded(x, z)) return null;
-    }
-    if (this.isExcluded(cx, cz)) return null;
-    if (this.waterPolys.length && this.inWaterPolygon(cx, cz)) return null;
-
-    const groundC = terrain.getTerrainHeight(cx, cz);
-    // Strict submerged riverfront exclusion: eliminates DHC Marina & every other half-submerged Han River building
-    if (groundC < 0.25 || minH < 0.10) return null;
-
-    const area = signedAreaXZ(ring);
-    if (area > 0) ring = [...ring].reverse(); // consistent outward winding
-
-    const chunk = this.chunkFor(cx, cz);
-    const wallPal = STYLE_WALL_PALETTES[style];
-    const wall = override ? override.clone() : new THREE.Color(wallPal[seed % wallPal.length]);
-    // Sun-bleached paint: pull storybook pastels toward believable masonry reflectance
-    const lum = wall.r * 0.3 + wall.g * 0.6 + wall.b * 0.1;
-    const fade = 0.74 + ((seed >>> 9) % 100) / 420;
-    wall.setRGB(
-      (wall.r * 0.84 + lum * 0.16) * fade * 0.84,
-      (wall.g * 0.84 + lum * 0.16) * fade * 0.84,
-      (wall.b * 0.84 + lum * 0.16) * fade * 0.84
-    );
-
-    const base = Math.max(0.4, Math.min(groundC, minH + 1.2));
-    const foot = Math.min(minH, groundC) - 2;
-    const topY = Math.max(0.4, groundC) + height;
-    const A = Math.abs(area);
-    const s01 = (seed % 9973) / 9973;
-
-    // Fit minimum-area oriented bounding rect for ALL footprints (enables hipped/gabled roofs on 4, 5, 6, 8+ vertex lots!)
-    const rect = minAreaRect(ring);
-    const rectFill = rect ? A / Math.max(1, 4 * rect.a * rect.b) : 0;
-    const pitchChance = style === 'religious' || style === 'industrial' ? 100 : style === 'residential' ? 66 : style === 'shophouse' ? 38 : style === 'civic' ? 36 : 0;
-    const pitched = !!rect && rectFill >= 0.72 && A < 520 && height < 18 && rect.b >= 1.7 && ((seed >>> 7) % 100) < pitchChance;
-
-    const parapet = pitched ? 0 : style === 'hotel' || style === 'commercial' ? 1.35 : 0.95;
-    const H = topY + parapet - base;
-    const sid = STYLE_ID[style];
-    const distFromCenter = Math.hypot(cx, cz);
-    const inCore = distFromCenter < 1750;
-
-    for (let i = 0; i < ring.length; i++) {
-      const p = ring[i], q = ring[(i + 1) % ring.length];
-      const dx = q[0] - p[0], dz = q[1] - p[1];
-      const l = Math.hypot(dx, dz);
-      if (l < 0.2) continue;
-      const n: [number, number, number] = [-dz / l, 0, dx / l];
-      const yt = topY + parapet;
-      this.quad(chunk.wall, [p[0], foot, p[1], q[0], foot, q[1], q[0], yt, q[1], p[0], yt, p[1]], n, [0, foot - base, l, foot - base, l, H, 0, H], wall, [sid, s01, l, H]);
-    }
-
-    if (pitched && rect) {
-      this.pitchedRoof(chunk, rect, topY, style, seed, wall, s01);
-    } else {
-      const roofPal = new THREE.Color().setScalar(0.9 + s01 * 0.9).multiply(new THREE.Color(1.05, 1.0, 0.94));
-      const tris = THREE.ShapeUtils.triangulateShape(ring.map(([x, z]) => new THREE.Vector2(x, -z)), []);
-      const f = chunk.flat;
-      const v = f.pos.length / 3;
-      for (const [x, z] of ring) {
-        f.pos.push(x, topY, z);
-        f.norm.push(0, 1, 0);
-        f.uv.push(x / 4, z / 4);
-        f.col.push(roofPal.r, roofPal.g, roofPal.b);
-      }
-      for (const [a, b, c] of tris) {
-        const ny = (ring[b][1] - ring[a][1]) * (ring[c][0] - ring[a][0]) - (ring[b][0] - ring[a][0]) * (ring[c][1] - ring[a][1]);
-        if (ny >= 0) f.idx.push(v + a, v + b, v + c);
-        else f.idx.push(v + a, v + c, v + b);
-      }
-      // Parapet: inner face and coping
-      const t = 0.24;
-      const inner: Pt[] = ring.map((p, i) => {
-        const a = ring[(i + ring.length - 1) % ring.length], b = ring[(i + 1) % ring.length];
-        const l1 = Math.hypot(p[0] - a[0], p[1] - a[1]) || 1, l2 = Math.hypot(b[0] - p[0], b[1] - p[1]) || 1;
-        const n1x = -(p[1] - a[1]) / l1, n1z = (p[0] - a[0]) / l1, n2x = -(b[1] - p[1]) / l2, n2z = (b[0] - p[0]) / l2;
-        const k = t / Math.max(0.35, 1 + n1x * n2x + n1z * n2z);
-        return [p[0] - (n1x + n2x) * k, p[1] - (n1z + n2z) * k];
-      });
-      const cop = wall.clone().multiplyScalar(0.92);
-      for (let i = 0; i < ring.length; i++) {
-        const j = (i + 1) % ring.length;
-        const p = inner[i], q = inner[j], P = ring[i], Q = ring[j];
-        const l = Math.hypot(q[0] - p[0], q[1] - p[1]);
-        if (l < 0.3) continue;
-        const yt = topY + parapet;
-        const nx = (q[1] - p[1]) / l, nz = -(q[0] - p[0]) / l;
-        this.quad(chunk.wall, [q[0], topY, q[1], p[0], topY, p[1], p[0], yt, p[1], q[0], yt, q[1]], [nx, 0, nz], [0, 2, l, 2, l, 2 + parapet, 0, 2 + parapet], cop, [0, s01, 1, 50]);
-        this.quad(chunk.wall, [P[0], yt, P[1], Q[0], yt, Q[1], q[0], yt, q[1], p[0], yt, p[1]], [0, 1, 0], [0, 6, l, 6, l, 6.2, 0, 6.2], cop, [0, s01, 1, 50]);
-      }
-      this.roofProps(chunk, ring, rect, cx, cz, topY, A, height, style, seed, s01, wall);
-    }
-
-    // ---- REAL 3D ARCHITECTURAL SILHOUETTE DETAILS (balconies, awnings, blade signs, cornices, AC condensers) ----
-    if (!passable) {
-      this.addFacadeDetails(chunk, ring, base, topY, parapet, height, style, seed, s01, wall, inCore, name);
-    }
-
-    this.collision.add({ ring, base: -Infinity, top: topY + parapet, passable });
-    this.buildingCount++;
-    return topY + parapet;
+    this.quad(b, [r[0][0], y + sy, r[0][1], r[1][0], y + sy, r[1][1], r[2][0], y + sy, r[2][1], r[3][0], y + sy, r[3][1]], [0, 1, 0], [0, 0, sx, 0, sx, sz, 0, sz], c, seed === undefined ? undefined : [PLAIN, seed, 9, 50]);
   }
 
   /** Hipped & gabled roofs fitted via minAreaRect (handles arbitrary 4+ vertex footprints, adapted from jeantimex/tokyo) */
@@ -856,394 +1095,6 @@ export class BuildingSystem {
     }
   }
 
-  /** Real 3D balconies, steel safety grilles, frosted glass rails, shopfront awnings, blade signs, cornices & wall AC units */
-  private addFacadeDetails(
-    chunk: Chunk,
-    ring: Pt[],
-    base: number,
-    topY: number,
-    parapet: number,
-    height: number,
-    style: BuildingStyle,
-    seed: number,
-    s01: number,
-    wall: THREE.Color,
-    inCore: boolean,
-    name?: string
-  ): void {
-    // Identify primary street-facing / longest candidate edges
-    interface Edge {
-      p: Pt;
-      q: Pt;
-      len: number;
-      dx: number;
-      dz: number;
-      nx: number;
-      nz: number;
-      score: number;
-    }
-    const edges: Edge[] = [];
-    for (let i = 0; i < ring.length; i++) {
-      const p = ring[i], q = ring[(i + 1) % ring.length];
-      const dx = q[0] - p[0], dz = q[1] - p[1];
-      const len = Math.hypot(dx, dz);
-      if (len < 2.6) continue;
-      const ux = dx / len, uz = dz / len;
-      const nx = -uz, nz = ux;
-      // Favor long sunny / riverfront edges slightly
-      edges.push({ p, q, len, dx: ux, dz: uz, nx, nz, score: len * (0.72 + 0.28 * Math.abs(nx)) });
-    }
-    if (!edges.length) return;
-    edges.sort((a, b) => b.score - a.score);
-
-    const gH = style === 'hotel' ? 4.8 : style === 'commercial' ? 5.2 : style === 'civic' ? 4.4 : 3.9;
-    const fH = style === 'hotel' ? 3.35 : style === 'commercial' ? 3.6 : 3.4;
-    const floors = Math.floor((topY - base - gH) / fH) + 1;
-
-    const slabCol = style === 'hotel'
-      ? wall.clone().lerp(new THREE.Color(0.92, 0.90, 0.85), 0.45)
-      : wall.clone().lerp(new THREE.Color(0.76, 0.74, 0.70), 0.25);
-    const slabDark = slabCol.clone().multiplyScalar(0.72);
-    const steelCol = new THREE.Color(0.11, 0.12, 0.13);
-    const alumCol = new THREE.Color(0.68, 0.70, 0.72);
-    const glassCol = new THREE.Color(0.32, 0.58, 0.62);
-
-    // 1. Projecting French-colonial heritage cornice ledges & subtle corner pilasters (civic, religious & heritage shophouses)
-    const isColonial = style === 'civic' || style === 'religious' || (style === 'shophouse' && (seed % 11) === 0 && height < 18);
-    if (isColonial && inCore) {
-      const trimCol = new THREE.Color(0.86, 0.82, 0.72);
-      const maxCorniceEdges = Math.min(edges.length, 4);
-      for (let ei = 0; ei < maxCorniceEdges; ei++) {
-        const e = edges[ei];
-        const mx = (e.p[0] + e.q[0]) * 0.5 + e.nx * 0.18;
-        const mz = (e.p[1] + e.q[1]) * 0.5 + e.nz * 0.18;
-        this.box(chunk.trim, mx, topY + parapet - 0.35, mz, e.len + 0.36, 0.28, 0.36, e.dx, e.dz, trimCol);
-        if (height > 6.5) {
-          this.box(chunk.trim, mx, base + gH - 0.25, mz, e.len + 0.24, 0.22, 0.26, e.dx, e.dz, trimCol);
-        }
-      }
-    }
-
-    // 2. Real 3D projecting balconies (floors 2+) on primary street-facing faces
-    const wantBalcony =
-      (style === 'hotel' && floors >= 2 && (seed % 3 !== 1 || height < 24)) ||
-      (style === 'residential' && inCore && floors >= 2 && (seed % 10) < 7) ||
-      (style === 'shophouse' && inCore && floors >= 2 && (seed % 10) < 6);
-
-    if (wantBalcony) {
-      const maxEdges = style === 'hotel' ? Math.min(2, edges.length) : 1;
-      const depth = style === 'hotel' ? 1.08 : style === 'residential' ? 0.90 : 0.78;
-      const useGlass = style === 'hotel' || (style === 'residential' && (seed % 5) === 0);
-      const maxFl = style === 'hotel' ? Math.min(floors, 18) : Math.min(floors, 7);
-      const flStep = floors > 18 ? 2 : 1; // keep ultra-tall towers breezy & readable
-
-      for (let ei = 0; ei < maxEdges; ei++) {
-        const e = edges[ei];
-        const inset = style === 'hotel' ? 1.2 : 0.32;
-        if (e.len < inset * 2 + 2.2) continue;
-        const ax = e.p[0] + e.dx * inset, az = e.p[1] + e.dz * inset;
-        const bx = e.q[0] - e.dx * inset, bz = e.q[1] - e.dz * inset;
-        const span = e.len - inset * 2;
-        const ox = e.nx * depth, oz = e.nz * depth;
-
-        for (let fl = 1; fl < maxFl; fl += flStep) {
-          const y0 = base + gH + (fl - 1) * fH - 0.14;
-          if (y0 + 1.25 > topY - 0.35) break;
-          const y1 = y0 + 0.15; // concrete slab top
-          const yR = y1 + (useGlass ? 0.96 : 0.92); // rail height
-
-          // Concrete projecting slab (top, underside, front fascia, sides)
-          this.quad(chunk.trim, [ax, y0, az, bx, y0, bz, bx + ox, y0, bz + oz, ax + ox, y0, az + oz], [0, -1, 0], [0, 0, 1, 0, 1, 1, 0, 1], slabDark);
-          this.quad(chunk.trim, [ax, y1, az, ax + ox, y1, az + oz, bx + ox, y1, bz + oz, bx, y1, bz], [0, 1, 0], [0, 0, 1, 0, 1, 1, 0, 1], slabCol);
-          this.quad(chunk.trim, [ax + ox, y0, az + oz, bx + ox, y0, bz + oz, bx + ox, y1, bz + oz, ax + ox, y1, az + oz], [e.nx, 0, e.nz], [0, 0, span, 0, span, 0.15, 0, 0.15], slabCol);
-          this.quad(chunk.trim, [ax, y0, az, ax + ox, y0, az + oz, ax + ox, y1, az + oz, ax, y1, az], [-e.dx, 0, -e.dz], [0, 0, 1, 0, 1, 1, 0, 1], slabDark);
-          this.quad(chunk.trim, [bx + ox, y0, bz + oz, bx, y0, bz, bx, y1, bz, bx + ox, y1, bz + oz], [e.dx, 0, e.dz], [0, 0, 1, 0, 1, 1, 0, 1], slabDark);
-
-          // Railing parapet: frosted aqua glass for coastal hotels vs crisp alpha-cutout steel grille for nhà ống (6 tris vs 100!)
-          const fcx = (ax + bx) * 0.5 + ox, fcz = (az + bz) * 0.5 + oz;
-          if (useGlass) {
-            this.quad(
-              chunk.glass,
-              [ax + ox, y1, az + oz, bx + ox, y1, bz + oz, bx + ox, yR, bz + oz, ax + ox, yR, az + oz],
-              [e.nx, 0, e.nz],
-              [0, 0, 1, 0, 1, 1, 0, 1],
-              glassCol
-            );
-            this.quad(
-              chunk.glass,
-              [ax, y1, az, ax + ox, y1, az + oz, ax + ox, yR, az + oz, ax, yR, az],
-              [-e.dx, 0, -e.dz],
-              [0, 0, 1, 0, 1, 1, 0, 1],
-              glassCol
-            );
-            this.quad(
-              chunk.glass,
-              [bx + ox, y1, bz + oz, bx, y1, bz, bx, yR, bz, bx + ox, yR, bz + oz],
-              [e.dx, 0, e.dz],
-              [0, 0, 1, 0, 1, 1, 0, 1],
-              glassCol
-            );
-            // Slim brushed aluminum handrail cap
-            this.quad(
-              chunk.prop,
-              [ax + ox, yR, az + oz, bx + ox, yR, bz + oz, bx + ox - e.nx * 0.08, yR, bz + oz - e.nz * 0.08, ax + ox - e.nx * 0.08, yR, az + oz - e.nz * 0.08],
-              [0, 1, 0],
-              [0, 0, 1, 0, 1, 1, 0, 1],
-              alumCol
-            );
-            void fcx; void fcz;
-          } else {
-            const repF = Math.max(1, span / 1.15);
-            const repS = Math.max(0.5, depth / 1.15);
-            this.quad(
-              chunk.rail,
-              [ax + ox, y1, az + oz, bx + ox, y1, bz + oz, bx + ox, yR, bz + oz, ax + ox, yR, az + oz],
-              [e.nx, 0, e.nz],
-              [0, 0, repF, 0, repF, 1, 0, 1],
-              steelCol
-            );
-            this.quad(
-              chunk.rail,
-              [ax, y1, az, ax + ox, y1, az + oz, ax + ox, yR, az + oz, ax, yR, az],
-              [-e.dx, 0, -e.dz],
-              [0, 0, repS, 0, repS, 1, 0, 1],
-              steelCol
-            );
-            this.quad(
-              chunk.rail,
-              [bx + ox, y1, bz + oz, bx, y1, bz, bx, yR, bz, bx + ox, yR, bz + oz],
-              [e.dx, 0, e.dz],
-              [0, 0, repS, 0, repS, 1, 0, 1],
-              steelCol
-            );
-          }
-          this.balconyCount++;
-        }
-      }
-    }
-
-    // 3. Real 3D sloped corrugated ground-floor shopfront awnings (over downtown shophouses & ground-floor shops)
-    if (inCore && (style === 'shophouse' || (style === 'commercial' && height < 28) || (style === 'hotel' && (seed % 3) === 0))) {
-      const e = edges[0];
-      if (e.len >= 3.2 && ((seed >>> 4) % 100) < (style === 'shophouse' ? 76 : 48)) {
-        const inset = 0.25;
-        const w = Math.min(e.len - inset * 2, style === 'shophouse' ? 10 : 7.5);
-        const startT = (e.len - w) * 0.5;
-        const ax = e.p[0] + e.dx * startT, az = e.p[1] + e.dz * startT;
-        const bx = ax + e.dx * w, bz = az + e.dz * w;
-        const proj = 1.45 + (s01 * 0.55);
-        const yWall = base + (style === 'shophouse' ? 3.05 : 3.55);
-        const yTip = yWall - proj * 0.28;
-        const ox = e.nx * proj, oz = e.nz * proj;
-        const [ar, ag, ab] = AWNING_PALETTE[(seed >>> 11) % AWNING_PALETTE.length];
-        const awnCol = new THREE.Color(ar * 1.9, ag * 1.9, ab * 1.9);
-        const nrm = new THREE.Vector3(e.nx * 0.28, 1, e.nz * 0.28).normalize();
-        const sl = Math.hypot(proj, yWall - yTip);
-
-        this.quad(
-          chunk.metal,
-          [ax, yWall, az, bx, yWall, bz, bx + ox, yTip, bz + oz, ax + ox, yTip, az + oz],
-          [nrm.x, nrm.y, nrm.z],
-          [0, 0, w / 2.2, 0, w / 2.2, sl / 2.2, 0, sl / 2.2],
-          awnCol
-        );
-        // Front valance flap
-        this.quad(
-          chunk.metal,
-          [ax + ox, yTip - 0.22, az + oz, bx + ox, yTip - 0.22, bz + oz, bx + ox, yTip, bz + oz, ax + ox, yTip, az + oz],
-          [e.nx, 0, e.nz],
-          [0, 0, w / 2.2, 0, w / 2.2, 0.1, 0, 0.1],
-          awnCol.clone().multiplyScalar(0.85)
-        );
-        // Two thin steel bracket struts anchoring awning edges
-        for (const [px, pz] of [[ax, az], [bx, bz]]) {
-          this.box(chunk.prop, px + ox * 0.45, yTip + 0.02, pz + oz * 0.45, 0.05, 0.05, proj * 0.9, e.nx, e.nz, steelCol);
-        }
-        this.awningCount++;
-      }
-    }
-
-    // 4. Projecting glowing vertical Vietnamese blade signs (signature Da Nang streetscape day & night!)
-    const wantsBlade = inCore && (style === 'shophouse' || style === 'hotel' || style === 'commercial') && height >= 6.8;
-    if (wantsBlade && ((seed >>> 6) % 100) < (style === 'shophouse' ? 42 : 55)) {
-      const e = edges[0];
-      if (e.len >= 3.4) {
-        const atEnd = (seed & 1) === 0;
-        const along = atEnd ? 0.65 : e.len - 0.65;
-        const sx0 = e.p[0] + e.dx * along;
-        const sz0 = e.p[1] + e.dz * along;
-        const bw = style === 'hotel' ? 1.05 : 0.72;
-        const bh = style === 'hotel' ? Math.min(4.6, Math.max(2.6, height * 0.22)) : 2.35 + ((seed >>> 14) % 10) * 0.09;
-        const yBot = base + (style === 'hotel' ? Math.min(height - bh - 1.5, 5.2 + (seed % 4) * 1.4) : 3.7 + (height > 10.5 ? ((seed >>> 3) % 3) * 1.0 : 0));
-        if (yBot + bh < topY) {
-          const gap = 0.24;
-          const p0x = sx0 + e.nx * gap, p0z = sz0 + e.nz * gap;
-          const p1x = sx0 + e.nx * (gap + bw), p1z = sz0 + e.nz * (gap + bw);
-          const tile = (seed >>> 5) % (BLADE_COLS * BLADE_ROWS);
-          const colIdx = tile % BLADE_COLS;
-          const rowIdx = Math.floor(tile / BLADE_COLS);
-          const u0 = (colIdx + 0.015) / BLADE_COLS;
-          const u1 = (colIdx + 0.985) / BLADE_COLS;
-          const v1 = 1 - (rowIdx + 0.008) / BLADE_ROWS;
-          const v0 = 1 - (rowIdx + 0.992) / BLADE_ROWS;
-          const white = new THREE.Color(1, 1, 1);
-
-          // Double-sided blade face (exact CCW + left-to-right reading orientation from both street directions)
-          this.quad(chunk.blade, [p1x, yBot, p1z, p0x, yBot, p0z, p0x, yBot + bh, p0z, p1x, yBot + bh, p1z], [e.dx, 0, e.dz], [u0, v0, u1, v0, u1, v1, u0, v1], white);
-          this.quad(chunk.blade, [p0x, yBot, p0z, p1x, yBot, p1z, p1x, yBot + bh, p1z, p0x, yBot + bh, p0z], [-e.dx, 0, -e.dz], [u0, v0, u1, v0, u1, v1, u0, v1], white);
-          // Wall mounting brackets
-          this.box(chunk.prop, sx0 + e.nx * (gap * 0.5), yBot + 0.35, sz0 + e.nz * (gap * 0.5), gap + 0.06, 0.06, 0.06, e.nx, e.nz, steelCol);
-          this.box(chunk.prop, sx0 + e.nx * (gap * 0.5), yBot + bh - 0.35, sz0 + e.nz * (gap * 0.5), gap + 0.06, 0.06, 0.06, e.nx, e.nz, steelCol);
-          this.bladeCount++;
-        }
-      }
-    }
-
-    // 5. Real OSM named building fascia signboards (using dynamic canvas atlas)
-    if (name && inCore) {
-      const slot = this.namedAtlas.index.get(name.trim().replace(/\s+/g, ' '));
-      if (slot !== undefined) {
-        const e = edges[0];
-        if (e.len >= 4.0) {
-          const sw = Math.min(e.len * 0.72, 6.2);
-          const sh = sw * 0.23;
-          const mx = (e.p[0] + e.q[0]) * 0.5 + e.nx * 0.16;
-          const mz = (e.p[1] + e.q[1]) * 0.5 + e.nz * 0.16;
-          const y0 = base + Math.min(topY - base - sh - 0.5, style === 'hotel' && height > 14 ? topY - base - sh - 1.2 : gH - 0.95);
-          const ci = slot % this.namedAtlas.cols;
-          const ri = Math.floor(slot / this.namedAtlas.cols);
-          const u0 = (ci + 0.008) / this.namedAtlas.cols;
-          const u1 = (ci + 0.992) / this.namedAtlas.cols;
-          const v1 = 1 - (ri + 0.03) / this.namedAtlas.rows;
-          const v0 = 1 - (ri + 0.97) / this.namedAtlas.rows;
-          const ax = mx - e.dx * sw * 0.5, az = mz - e.dz * sw * 0.5;
-          const bx = mx + e.dx * sw * 0.5, bz = mz + e.dz * sw * 0.5;
-          this.quad(
-            this.namedBucket,
-            [ax, y0, az, bx, y0, bz, bx, y0 + sh, bz, ax, y0 + sh, az],
-            [e.nx, 0, e.nz],
-            [u0, v0, u1, v0, u1, v1, u0, v1],
-            new THREE.Color(1, 1, 1)
-          );
-        }
-      }
-    }
-
-    // 6. Instanced wall-mounted AC condenser units beside upper-floor windows (1 city-wide draw call!)
-    if (this.acMatrices.length < this.maxAcUnits && Math.hypot(edges[0].p[0], edges[0].p[1]) < 1550 && (style === 'shophouse' || style === 'residential') && floors >= 2) {
-      const e = edges[0];
-      if (e.len >= 3.2 && ((seed >>> 2) % 100) < 62) {
-        const count = Math.min(2, floors - 1, this.maxAcUnits - this.acMatrices.length);
-        for (let i = 0; i < count; i++) {
-          const fl = 1 + i + ((seed >>> (i + 3)) % Math.max(1, floors - 1 - i));
-          const uy = base + gH + (fl - 1) * fH + 1.05;
-          if (uy > topY - 1.2) continue;
-          const t = 0.16 + ((seed + i * 37) % 100) / 145;
-          this.tmpObj.position.set(e.p[0] + e.dx * e.len * t, uy, e.p[1] + e.dz * e.len * t);
-          this.tmpObj.rotation.set(0, Math.atan2(-e.nz, e.nx), 0);
-          this.tmpObj.scale.setScalar(0.95 + ((seed + i * 11) % 20) * 0.01);
-          this.tmpObj.updateMatrix();
-          this.acMatrices.push(this.tmpObj.matrix.clone());
-        }
-      }
-    }
-  }
-
-  /** Upgraded rooftops: Sơn Hà water tanks, multi-unit AC condenser banks, stair penthouses & coastal hotel sky-bar crowns */
-  private roofProps(
-    chunk: Chunk,
-    ring: Pt[],
-    rect: MinRect | null,
-    cx: number,
-    cz: number,
-    y: number,
-    area: number,
-    height: number,
-    style: BuildingStyle,
-    seed: number,
-    s01: number,
-    wall: THREE.Color
-  ): void {
-    const l0 = Math.hypot(ring[1][0] - ring[0][0], ring[1][1] - ring[0][1]) || 1;
-    const ax = rect ? rect.ax : (ring[1][0] - ring[0][0]) / l0;
-    const az = rect ? rect.az : (ring[1][1] - ring[0][1]) / l0;
-    const bx = -az, bz = ax;
-    const R = Math.sqrt(area);
-    const at = (u: number, v: number): Pt => [cx + ax * u * R + bx * v * R, cz + az * u * R + bz * v * R];
-    const rnd = (k: number) => ((((seed >>> (k % 17)) ^ (seed * (k + 3))) >>> 0) % 1000) / 1000;
-    const steel = new THREE.Color(0.72, 0.74, 0.76);
-    const acCol = new THREE.Color(0.54, 0.56, 0.57);
-    const darkFan = new THREE.Color(0.14, 0.15, 0.16);
-    const inside = ([x, z]: Pt) => pointIn(x, z, ring);
-
-    if (style === 'hotel' || style === 'commercial') {
-      if (area > 85) {
-        const hh = height > 28 ? 4.4 : 3.0;
-        const cw = Math.min(R * 0.46, rect ? rect.a * 1.25 : R * 0.46);
-        const cd = Math.min(R * 0.34, rect ? rect.b * 1.15 : R * 0.34);
-        const crownWall = wall.clone().multiplyScalar(0.84);
-        this.box(chunk.wall, cx, y, cz, cw, hh, cd, ax, az, crownWall, s01);
-        // Overhanging flat sun-brow slab lip
-        this.box(chunk.trim, cx, y + hh, cz, cw + 0.9, 0.28, cd + 0.9, ax, az, crownWall.clone().multiplyScalar(1.08));
-
-        // Coastal hotel & high-rise architectural crown pergola + subtle warm/cyan night LED crown band!
-        if (height >= 24) {
-          const [lr, lg, lb] = CROWN_LED_COLORS[(seed >>> 10) % CROWN_LED_COLORS.length];
-          const ledCol = new THREE.Color(lr, lg, lb);
-          // Second stepped penthouse tier
-          this.box(chunk.wall, cx + ax * R * 0.05, y + hh + 0.28, cz + az * R * 0.05, cw * 0.52, 2.5, cd * 0.58, ax, az, wall.clone().multiplyScalar(0.74), s01);
-          // Rooftop architectural pergola fins spanning crown deck
-          if (style === 'hotel' && (seed % 2) === 0 && rect) {
-            const pLen = Math.min(rect.a * 1.5, cw + 4.0);
-            const pWid = Math.min(rect.b * 1.4, cd + 3.2);
-            this.box(chunk.trim, cx, y + 3.2, cz - bz * pWid * 0.44, pLen, 0.34, 0.34, ax, az, wall.clone().multiplyScalar(1.05));
-            this.box(chunk.trim, cx, y + 3.2, cz + bz * pWid * 0.44, pLen, 0.34, 0.34, ax, az, wall.clone().multiplyScalar(1.05));
-            for (let fi = -2; fi <= 2; fi++) {
-              const ox = ax * (fi / 4) * pLen;
-              const oz = az * (fi / 4) * pLen;
-              this.box(chunk.trim, cx + ox, y + 3.2, cz + oz, 0.28, 0.32, pWid, ax, az, wall.clone().multiplyScalar(1.0));
-            }
-          }
-          // Glowing crown accent strip wrapping upper parapet
-          this.box(this.crownLedBucket, cx, y + hh - 0.12, cz, cw + 0.96, 0.24, cd + 0.96, ax, az, ledCol);
-        }
-      }
-      // Multi-unit rooftop AC condenser chiller banks (concrete plinth + fan caps)
-      const banks = Math.min(6, Math.max(1, Math.floor(area / 95)));
-      for (let i = 0; i < banks; i++) {
-        const p = at((rnd(i) - 0.5) * 0.72, i % 2 ? 0.29 : -0.29);
-        if (!inside(p)) continue;
-        this.box(chunk.prop, p[0], y, p[1], 2.2, 0.22, 1.35, ax, az, new THREE.Color(0.35, 0.35, 0.34));
-        this.box(chunk.prop, p[0], y + 0.22, p[1], 1.85, 1.25, 1.1, ax, az, acCol);
-        this.box(chunk.prop, p[0], y + 1.47, p[1], 1.35, 0.08, 0.85, ax, az, darkFan);
-      }
-      return;
-    }
-
-    // Stair/elevator penthouse with overhanging sun-brow lip
-    if (area > 26 && rnd(1) < 0.72) {
-      const p = at(0.0, rnd(2) < 0.5 ? 0.28 : -0.28);
-      if (inside(p)) {
-        const pw = Math.min(3.2, R * 0.42), pd = Math.min(3.6, R * 0.40);
-        this.box(chunk.wall, p[0], y, p[1], pw, 2.55, pd, ax, az, wall, s01);
-        this.box(chunk.trim, p[0], y + 2.55, p[1], pw + 0.45, 0.2, pd + 0.45, ax, az, wall.clone().multiplyScalar(0.88));
-      }
-    }
-    // Signature stainless-steel Sơn Hà rooftop water tank on 4-leg stand
-    if (rnd(3) < 0.75) {
-      const p = at((rnd(4) - 0.5) * 0.2, (rnd(5) - 0.5) * 0.34);
-      if (inside(p)) this.tank(chunk.prop, p[0], y, p[1], ax, az, steel);
-    }
-    // Twin small rooftop AC condenser units
-    if (rnd(6) < 0.55) {
-      const p = at(0.14, (rnd(7) - 0.5) * 0.56);
-      if (inside(p)) {
-        this.box(chunk.prop, p[0], y, p[1], 0.9, 0.65, 0.38, ax, az, acCol);
-        this.box(chunk.prop, p[0] + ax * 1.05, y, p[1] + az * 1.05, 0.9, 0.65, 0.38, ax, az, acCol);
-      }
-    }
-  }
-
   private toGeo(b: Bucket): THREE.BufferGeometry {
     const g = new THREE.BufferGeometry();
     g.setAttribute('position', new THREE.Float32BufferAttribute(b.pos, 3));
@@ -1256,104 +1107,68 @@ export class BuildingSystem {
     return g;
   }
 
-  private flush(): void {
+  private flush(facade: THREE.MeshStandardMaterial): void {
     const S = Assets.surfaces;
     const surf = (name: 'concrete' | 'rooftile' | 'corrugated', o: THREE.MeshStandardMaterialParameters) =>
       new THREE.MeshStandardMaterial({ map: S[name].diff, normalMap: S[name].nor, roughnessMap: S[name].arm, vertexColors: true, ...o });
-
-    const bladeAtlas = buildBladeSignAtlas();
-    this.bladeMat = new THREE.MeshStandardMaterial({
-      map: bladeAtlas.map,
-      emissiveMap: bladeAtlas.emissiveMap,
-      emissive: new THREE.Color(1, 1, 1),
-      emissiveIntensity: 0.08,
-      roughness: 0.42,
-      metalness: 0.08,
-    });
-
-    this.crownLedMat = new THREE.MeshStandardMaterial({
-      vertexColors: true,
-      emissive: new THREE.Color(1, 1, 1),
-      emissiveIntensity: 0.0,
-      roughness: 0.25,
-      metalness: 0.2,
-    });
-    this.crownLedMat.onBeforeCompile = (sh) => {
-      sh.uniforms.uNight = facadeUniforms.uNight;
-      sh.fragmentShader = sh.fragmentShader
-        .replace('#include <common>', '#include <common>\nuniform float uNight;')
-        .replace('#include <emissivemap_fragment>', '#include <emissivemap_fragment>\ntotalEmissiveRadiance += diffuseColor.rgb * uNight * 1.45;');
-    };
-
     const mats: Record<LayerName, THREE.MeshStandardMaterial> = {
-      wall: createFacadeMaterial(),
+      wall: facade,
       flat: surf('concrete', { roughness: 1.4, color: new THREE.Color(1.6, 1.6, 1.6) }),
       tile: surf('rooftile', { roughness: 1 }),
       metal: surf('corrugated', { roughness: 1.05, metalness: 0.28, side: THREE.DoubleSide }),
-      prop: new THREE.MeshStandardMaterial({ vertexColors: true, metalness: 0.72, roughness: 0.34 }),
-      trim: new THREE.MeshStandardMaterial({ map: S.plaster.diff, vertexColors: true, roughness: 0.84, metalness: 0.02 }),
-      glass: new THREE.MeshStandardMaterial({ vertexColors: true, transparent: true, opacity: 0.56, roughness: 0.08, metalness: 0.22, side: THREE.DoubleSide, depthWrite: false }),
-      rail: new THREE.MeshStandardMaterial({ map: buildBalconyGrilleTexture(), alphaTest: 0.45, roughness: 0.42, metalness: 0.55, side: THREE.DoubleSide }),
-      blade: this.bladeMat,
+      trim: new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.8 }),
+      glass: new THREE.MeshStandardMaterial({ vertexColors: true, transparent: true, opacity: 0.5, roughness: 0.08, metalness: 0.3, side: THREE.DoubleSide, depthWrite: false }),
     };
-    this.materials.push(...Object.values(mats), this.crownLedMat);
-
+    this.materials.push(...Object.values(mats).slice(1));
+    const add = (b: Bucket, mat: THREE.Material, name: string, cast: boolean, receive = true) => {
+      const m = new THREE.Mesh(this.toGeo(b), mat);
+      m.castShadow = cast;
+      m.receiveShadow = receive;
+      m.matrixAutoUpdate = false;
+      m.name = name;
+      this.group.add(m);
+      return m;
+    };
     for (const c of this.chunks.values()) {
       for (const k of Object.keys(c) as LayerName[]) {
-        const b = c[k];
-        if (!b.idx.length) continue;
-        const m = new THREE.Mesh(this.toGeo(b), mats[k]);
-        // Thin decorative layers (prop, rail, glass, blade) skip 3-cascade shadow maps to stay silky fast!
-        m.castShadow = k === 'wall' || k === 'tile' || k === 'metal' || k === 'trim';
-        m.receiveShadow = k !== 'blade';
-        m.matrixAutoUpdate = false;
-        m.name = `Buildings_${k}`;
-        this.group.add(m);
+        if (!c[k].idx.length) continue;
+        // Ledges and glass shade too little to be worth three more passes; walls carry the silhouette
+        const m = add(c[k], mats[k], `Buildings_${k}`, k === 'wall' || k === 'tile' || k === 'metal');
+        if (k === 'wall') m.renderOrder = -0.5;
+        if (k === 'glass') {
+          m.userData.keepSeparate = true; // switched off by distance, chunk by chunk
+          this.glassMeshes.push(m);
+        }
+        if (k === 'glass' || k === 'trim') {
+          // Ledges are lost in the ripples: leave them out of the water mirror
+          m.onBeforeRender = (_r, _s, cam) => void (m.geometry.drawRange.count = cam.position.y < 0 ? 0 : Infinity);
+        }
       }
     }
     this.chunks.clear();
 
-    // Single city-wide mesh for real OSM building name signboards (1 draw call)
     if (this.namedBucket.idx.length) {
-      this.namedMat = new THREE.MeshStandardMaterial({
-        map: this.namedAtlas.tex,
-        emissiveMap: this.namedAtlas.tex,
-        emissive: new THREE.Color(1, 1, 1),
-        emissiveIntensity: 0.08,
-        roughness: 0.42,
-        metalness: 0.05,
-        polygonOffset: true,
-        polygonOffsetFactor: -1,
-      });
+      this.namedMat = new THREE.MeshStandardMaterial({ map: this.namedAtlas.tex, emissiveMap: this.namedAtlas.tex, emissive: new THREE.Color(1, 1, 1), emissiveIntensity: 0.08, roughness: 0.42, side: THREE.DoubleSide });
       this.materials.push(this.namedMat);
-      const nm = new THREE.Mesh(this.toGeo(this.namedBucket), this.namedMat);
-      nm.name = 'Buildings_namedSigns';
-      nm.matrixAutoUpdate = false;
-      this.group.add(nm);
+      add(this.namedBucket, this.namedMat, 'Buildings_namedSigns', false);
     }
-
-    // Single city-wide mesh for coastal hotel skyline LED crown bands (1 draw call)
-    if (this.crownLedBucket.idx.length) {
-      const lm = new THREE.Mesh(this.toGeo(this.crownLedBucket), this.crownLedMat);
-      lm.name = 'Buildings_crownLed';
-      lm.matrixAutoUpdate = false;
-      this.group.add(lm);
+    if (this.ledBucket.idx.length) {
+      const led = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.2 });
+      led.onBeforeCompile = (sh) => {
+        sh.uniforms.uNight = facadeUniforms.uNight;
+        sh.fragmentShader = sh.fragmentShader
+          .replace('#include <common>', '#include <common>\nuniform float uNight;')
+          .replace('#include <emissivemap_fragment>', 'totalEmissiveRadiance += diffuseColor.rgb * uNight * 1.7;');
+      };
+      this.materials.push(led);
+      add(this.ledBucket, led, 'Buildings_led', false);
     }
-
-    // Single city-wide InstancedMesh for wall-mounted outdoor AC condenser units (1 draw call!)
-    if (this.acMatrices.length) {
-      const acMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.48, metalness: 0.35 });
-      this.materials.push(acMat);
-      const acInst = new THREE.InstancedMesh(buildAcUnitGeometry(), acMat, this.acMatrices.length);
-      for (let i = 0; i < this.acMatrices.length; i++) {
-        acInst.setMatrixAt(i, this.acMatrices[i]);
-      }
-      acInst.instanceMatrix.needsUpdate = true;
-      acInst.computeBoundingSphere();
-      acInst.castShadow = false;
-      acInst.receiveShadow = true;
-      acInst.name = 'Buildings_acUnits';
-      this.group.add(acInst);
+    if (this.beacons.length) {
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.Float32BufferAttribute(this.beacons, 3));
+      const pts = new THREE.Points(g, this.beaconMat);
+      pts.name = 'AviationBeacons';
+      this.group.add(pts);
     }
   }
 
@@ -1362,26 +1177,24 @@ export class BuildingSystem {
     return this.collision.roofAt(x, z);
   }
 
-  update(nightFactor: number): void {
+  update(nightFactor: number, camera?: THREE.Camera): void {
     facadeUniforms.uNight.value = nightFactor;
     this.beaconMat.opacity = nightFactor;
-    const signGlow = 0.08 + nightFactor * 1.45;
-    if (this.bladeMat) this.bladeMat.emissiveIntensity = signGlow;
-    if (this.namedMat) this.namedMat.emissiveIntensity = signGlow * 0.9;
+    if (this.namedMat) this.namedMat.emissiveIntensity = 0.08 + nightFactor * 1.3;
+    if (!camera) return;
+    this.houses.update(camera);
+    for (const m of this.glassMeshes) {
+      const s = m.geometry.boundingSphere!;
+      m.visible = s.center.distanceTo(camera.position) - s.radius < GLASS_RANGE;
+    }
   }
 
-  getStats(): { buildings: number; infill: number; balconies: number; awnings: number; bladeSigns: number; acUnits: number } {
-    return {
-      buildings: this.buildingCount - this.infillCount,
-      infill: this.infillCount,
-      balconies: this.balconyCount,
-      awnings: this.awningCount,
-      bladeSigns: this.bladeCount,
-      acUnits: this.acMatrices.length,
-    };
+  getStats(): { buildings: number; infill: number; towers: number } {
+    return { buildings: this.buildingCount - this.infillCount, infill: this.infillCount, towers: this.towerCount };
   }
 
   dispose(): void {
+    this.houses.dispose();
     this.group.traverse((o) => {
       if (o instanceof THREE.Mesh || o instanceof THREE.Points) o.geometry.dispose();
     });

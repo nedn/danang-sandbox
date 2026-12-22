@@ -1,9 +1,14 @@
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import type { WorldQuery } from '../core/types';
-import { loadGLTF, MODEL_MANIFEST } from '../render/gltfAssets';
-import { solidRound } from './solids';
+import { buildDragon } from './dragonSculpture';
+import { solidBox } from './solids';
 import {
   buildBridgeDeck,
+  crease,
+  detailLod,
+  detailPart,
+  floodlit,
   getGlowSpriteTexture,
   sampleColorPalette,
 } from './landmarkUtils';
@@ -45,12 +50,12 @@ interface DragonGoldUniforms {
   uDragonNight: { value: number };
   uDragonLedA: { value: THREE.Color };
   uDragonLedB: { value: THREE.Color };
+  uDragonFire: { value: number };
 }
 
 /**
- * Cầu Rồng (Dragon Bridge) — real CC0 3DMR Cầu Rồng GLB mounted seamlessly onto
- * our 6-lane Han River roadway deck, with brushed-gold clearcoat PBR + procedural
- * triplanar scale relief, traveling night LED wave, and aligned fire/water show.
+ * Cầu Rồng (Dragon Bridge): six-lane deck with the golden steel dragon rising through its median,
+ * LED floodlighting that travels along the body at night, and the fire and water show at the mouth.
  */
 export class DragonBridge {
   readonly group = new THREE.Group();
@@ -59,20 +64,17 @@ export class DragonBridge {
   /** Only the static deck & piers should be considered by mergeStaticMeshes */
   readonly staticMergeRoot: THREE.Group;
 
-  private readonly glbRoot = new THREE.Group();
-  private readonly fallbackGroup = new THREE.Group();
   private readonly railingGlowMeshes: THREE.Mesh[];
   private readonly dragonUniforms: DragonGoldUniforms = {
     uDragonTime: { value: 0 },
     uDragonNight: { value: 0 },
     uDragonLedA: { value: new THREE.Color(0xffbf2e) },
     uDragonLedB: { value: new THREE.Color(0x1ce8c8) },
+    uDragonFire: { value: 0 },
   };
-  private readonly goldMats: THREE.MeshPhysicalMaterial[] = [];
-  private throatMat: THREE.MeshStandardMaterial | null = null;
-  private disposed = false;
+  private readonly goldMat: THREE.MeshStandardMaterial;
 
-  // Fire & Water Show state (updated automatically once dragon_bridge.glb aligns)
+  // Fire & Water Show state 
   private readonly mouthLocalPos = new THREE.Vector3(314, 44.0, 0);
   private readonly mouthLight: THREE.PointLight;
   private showActive = false;
@@ -132,11 +134,15 @@ export class DragonBridge {
       peakY,
       segments: 60,
       lanes: 6,
-      girderDepth: 2.8,
-      pierPositions: [0.16, 0.31, 0.5, 0.69, 0.84],
-      pierWidthFactor: 0.78,
-      concreteColor: 0xdfe3e8,
-      railingColor: 0xf0c755,
+      girderDepth: 3.0,
+      pierPositions: [],
+      concreteColor: 0xd9d8d2,
+      girderColor: 0x6b7178,
+      railingColor: 0xd4d8da,
+      postColor: 0x1f8a45,
+      medianHeight: 0.4,
+      floodColor: 0x2038ff,
+      lampOrnament: true,
     });
     this.staticMergeRoot = deck.group;
     this.group.add(deck.group);
@@ -144,23 +150,22 @@ export class DragonBridge {
 
     const deckHeightAtX = (lx: number) => deck.heightAt((lx + BRIDGE_LENGTH / 2) / BRIDGE_LENGTH);
 
-    // Register median pier anchor collisions matching Cầu Rồng arch legs
-    const supportUs = [0.04, 0.2, 0.37, 0.63, 0.8, 0.96];
-    for (const u of supportUs) {
-      const lx = -282 + 564 * u;
-      const ly = deckHeightAtX(lx);
-      for (const s of [-1, 1]) {
-        solidRound(world, this.group, lx, s * 2.2, 1.35, ly - 1, ly + 6, true);
-      }
+    const dragon = buildDragon(deckHeightAtX);
+    this.goldMat = this.makeGoldMaterial();
+    for (const s of dragon.sections) {
+      const lod = new THREE.LOD();
+      lod.position.copy(s.center);
+      [s.near, s.far].forEach((geo, i) => {
+        const mesh = new THREE.Mesh(geo, this.goldMat);
+        mesh.castShadow = true;
+        mesh.receiveShadow = true;
+        lod.addLevel(mesh, i * 240, 0.05);
+      });
+      this.group.add(lod);
     }
-
-    // Minimal temporary golden arch silhouette while 216 KB GLB finishes decoding
-    this.fallbackGroup.name = 'DragonBridgeFallback';
-    this.buildFallbackArches(deckHeightAtX);
-    this.group.add(this.fallbackGroup);
-
-    this.glbRoot.name = 'DragonBridgeGLB';
-    this.group.add(this.glbRoot);
+    this.mouthLocalPos.copy(dragon.mouth);
+    this.buildFootings(world, dragon.feet, deckHeightAtX);
+    this.buildHangers(dragon.hangers, deckHeightAtX);
 
     // Dynamic Mouth Light for Fire & Water Show
     this.mouthLight = new THREE.PointLight(0xff7a1a, 0, 175, 1.75);
@@ -212,254 +217,92 @@ export class DragonBridge {
     this.waterPoints.frustumCulled = false;
     this.group.add(this.waterPoints);
 
-    void this.loadDragonGLB(deckHeightAtX, peakY);
   }
 
-  private spineHeightOffset(u: number): number {
-    const humpEnvelopes = [
-      { c: 0.1, w: 0.085, h: 12 },
-      { c: 0.28, w: 0.095, h: 19 },
-      { c: 0.5, w: 0.125, h: 31 },
-      { c: 0.73, w: 0.095, h: 21 },
-      { c: 0.91, w: 0.08, h: 14 },
-    ];
-    let h = 5.2;
-    for (const e of humpEnvelopes) {
-      const d = (u - e.c) / e.w;
-      if (Math.abs(d) < 1) {
-        const bell = Math.cos(d * Math.PI * 0.5);
-        h = Math.max(h, 5.2 + e.h * bell * bell);
-      }
-    }
-    return h;
-  }
-
-  private buildFallbackArches(deckHeightAtX: (x: number) => number): void {
-    const gold = this.makeDragonGoldMaterial(0xf7b924, 0.26, 0.88, 0.7);
-    const pts: THREE.Vector3[] = [];
-    for (let i = 0; i <= 72; i++) {
-      const u = i / 72;
-      const x = -282 + u * 564;
-      pts.push(new THREE.Vector3(x, deckHeightAtX(x) + this.spineHeightOffset(u), 0));
-    }
-    const mesh = new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts), 84, 1.35, 8, false), gold);
-    mesh.castShadow = true;
-    this.fallbackGroup.add(mesh);
-  }
-
-  private makeDragonGoldMaterial(hex: number, roughness: number, metalness: number, clearcoat: number): THREE.MeshPhysicalMaterial {
-    const mat = new THREE.MeshPhysicalMaterial({
-      color: hex,
-      roughness,
-      metalness,
-      clearcoat,
-      clearcoatRoughness: 0.16,
-      emissive: 0xffa800,
-      emissiveIntensity: 0.05,
-    });
-    const uniforms = this.dragonUniforms;
-    mat.onBeforeCompile = (shader) => {
-      shader.uniforms.uDragonTime = uniforms.uDragonTime;
-      shader.uniforms.uDragonNight = uniforms.uDragonNight;
-      shader.uniforms.uDragonLedA = uniforms.uDragonLedA;
-      shader.uniforms.uDragonLedB = uniforms.uDragonLedB;
-      shader.vertexShader = shader.vertexShader
-        .replace(
-          '#include <common>',
-          '#include <common>\nvarying vec3 vDragObjPos;\nvarying vec3 vDragWorldN;',
-        )
-        .replace(
-          '#include <begin_vertex>',
-          '#include <begin_vertex>\nvDragObjPos = (modelMatrix * vec4(transformed, 1.0)).xyz;\nvDragWorldN = normalize(mat3(modelMatrix) * objectNormal);',
-        );
-      shader.fragmentShader = shader.fragmentShader
-        .replace(
-          '#include <common>',
-          `#include <common>
-varying vec3 vDragObjPos;
-varying vec3 vDragWorldN;
-uniform float uDragonTime;
-uniform float uDragonNight;
-uniform vec3 uDragonLedA;
-uniform vec3 uDragonLedB;`,
-        )
-        .replace(
-          '#include <color_fragment>',
-          `#include <color_fragment>
-// Triplanar brushed metallic gold scale micro-variation (dragon_bridge.glb has no UVs)
-float sx = sin(vDragObjPos.x * 1.45 + vDragObjPos.y * 0.45);
-float sy = sin(vDragObjPos.y * 2.15 + vDragObjPos.z * 1.25);
-float panel = smoothstep(-0.35, 0.85, sx * sy);
-float brush = 0.94 + 0.08 * sin(vDragObjPos.x * 7.0 + vDragObjPos.z * 5.0);
-diffuseColor.rgb *= mix(0.88, 1.08, panel) * brush;`,
-        )
-        .replace(
-          '#include <emissivemap_fragment>',
-          `#include <emissivemap_fragment>
-// Traveling night LED wave sweeping cleanly East-West across the golden steel arches
-float wave = 0.5 + 0.5 * sin(vDragObjPos.x * 0.022 - uDragonTime * 1.45 + vDragObjPos.y * 0.06);
-float underGlow = clamp(0.35 - vDragWorldN.y * 0.55, 0.15, 1.0);
-vec3 ledCol = mix(uDragonLedA, uDragonLedB, wave);
-totalEmissiveRadiance += ledCol * uDragonNight * (0.16 + 0.36 * pow(wave, 2.2)) * (0.6 + 0.5 * underGlow);`,
-        );
+  /** White concrete plinths where the tubes meet the median, and the river piers they dive into */
+  private buildFootings(world: WorldQuery, feet: { x: number; dir: number }[], deckY: (x: number) => number): void {
+    const plinths: THREE.BufferGeometry[] = [];
+    const extrude = (pts: [number, number][], depth: number, x: number, y: number, z: number, dir: number) => {
+      const s = new THREE.Shape(pts.map(([px, py]) => new THREE.Vector2(px * dir, py)));
+      plinths.push(new THREE.ExtrudeGeometry(s, { depth, bevelEnabled: false }).translate(x, y, z - depth / 2));
     };
-    this.goldMats.push(mat);
-    return mat;
+    for (const { x, dir } of feet) {
+      const y = deckY(x);
+      extrude([[-5.2, -0.6], [-3.4, 1.7], [1.2, 1.9], [5.2, 1.0], [6.4, -0.6]], 4.7, x, y, 0, dir);
+      // Saw-tooth cheek walls
+      for (const z of [-2.5, 2.5]) extrude([[-5.8, -0.6], [-4.2, 2.6], [-2.6, 1.7], [-0.8, 3.1], [0.8, 1.9], [2.6, 3.0], [4.2, 1.6], [7.2, -0.6]], 0.42, x, y, z, dir);
+      solidBox(world, this.group, x + dir * 1.5, 0, 14, 5.4, y - 1, y + 6, true);
+    }
+    const white = new THREE.MeshStandardMaterial({ color: 0xe6e4dd, roughness: 0.8, metalness: 0 });
+    const plinth = new THREE.Mesh(mergeGeometries(plinths)!, white);
+    plinth.castShadow = true;
+    plinth.receiveShadow = true;
+    this.group.add(plinth);
+
+    const parts: THREE.BufferGeometry[] = [];
+    for (const x of [-247, -92, 114, 211]) {
+      const top = deckY(x) - 2.85, len = x === -247 || x === 211 ? 13 : 20;
+      // Twin walls leave a slot down the middle, where the golden tubes run into the base
+      const wall = new THREE.Shape();
+      wall.moveTo(-len / 2, -7);
+      wall.lineTo(-len / 2 - 1.2, top);
+      wall.lineTo(len / 2 + 1.2, top);
+      wall.lineTo(len / 2, -7);
+      for (const z of [-7.6, 3.1]) parts.push(new THREE.ExtrudeGeometry(wall, { depth: 4.5, bevelEnabled: true, bevelSize: 0.5, bevelThickness: 0.5, bevelSegments: 2 }).translate(x, 0, z));
+      const cap = new THREE.Shape();
+      cap.absellipse(0, 0, len * 0.5 + 5, 10.5, 0, Math.PI * 2);
+      parts.push(new THREE.ExtrudeGeometry(cap, { depth: 8.5, bevelEnabled: true, bevelSize: 0.4, bevelThickness: 0.4, bevelSegments: 2, curveSegments: 20 }).rotateX(-Math.PI / 2).translate(x, -7, 0));
+    }
+    const pierMat = floodlit(new THREE.MeshStandardMaterial({ color: 0xc9c9c4, roughness: 0.85, metalness: 0 }), 0x2a3cff, 1.1, 9, 10);
+    const piers = new THREE.Mesh(crease(...parts), pierMat);
+    piers.receiveShadow = true;
+    this.group.add(piers);
   }
 
-  private async loadDragonGLB(deckHeightAtX: (x: number) => number, peakY: number): Promise<void> {
-    try {
-      const gltf = await loadGLTF(MODEL_MANIFEST.dragonBridge.url);
-      if (this.disposed) return;
-
-      const scene = gltf.scene.clone(true);
-      const stripSet = new Set([
-        ...MODEL_MANIFEST.dragonBridge.stripMaterials,
-        'material_0',
-        'material',
-      ]);
-      const goldMain = this.makeDragonGoldMaterial(0xf7ba26, 0.25, 0.9, 0.72);
-      const goldHead = this.makeDragonGoldMaterial(0xffca3a, 0.22, 0.9, 0.82);
-      const goldAccent = this.makeDragonGoldMaterial(0xffe066, 0.18, 0.94, 0.9);
-
-      const dragonMeshes: THREE.Mesh[] = [];
-      const headMeshes: THREE.Mesh[] = [];
-      const deckRefMeshes: THREE.Mesh[] = [];
-
-      scene.traverse((obj) => {
-        const mesh = obj as THREE.Mesh;
-        if (!mesh.isMesh) return;
-        const m = mesh.material as THREE.Material;
-        const mName = m?.name ?? '';
-
-        if (mName === 'Blacktop_New') {
-          deckRefMeshes.push(mesh);
-        }
-        if (stripSet.has(mName)) {
-          mesh.visible = false;
-          return;
-        }
-        if (mName === '_0038_Orange') {
-          mesh.material = goldMain;
-          dragonMeshes.push(mesh);
-        } else if (mName === '_0038_Orange-2' || mName === 'dua') {
-          mesh.material = goldHead;
-          dragonMeshes.push(mesh);
-          headMeshes.push(mesh);
-        } else if (mName === 'dua_1') {
-          mesh.material = goldAccent;
-          dragonMeshes.push(mesh);
-          headMeshes.push(mesh);
-        } else {
-          mesh.visible = false;
-          return;
-        }
-        mesh.castShadow = true;
-        mesh.receiveShadow = true;
-      });
-
-      // Step 1: Rotate so dragon head faces East (+X) and cancel SketchUp yaw skew via regression
-      scene.rotation.y = MODEL_MANIFEST.dragonBridge.rotateY;
-      scene.updateMatrixWorld(true);
-
-      const p = new THREE.Vector3();
-      // Refine exact yaw skew using the long arch spine vertices (_0038_Orange)
-      let sx = 0, sz = 0, sxx = 0, sxz = 0, nPts = 0;
-      for (const mesh of dragonMeshes) {
-        if ((mesh.material as THREE.Material) !== goldMain) continue;
-        const pos = mesh.geometry.attributes.position;
-        if (!pos) continue;
-        const step = Math.max(1, Math.floor(pos.count / 1200));
-        for (let i = 0; i < pos.count; i += step) {
-          p.fromBufferAttribute(pos, i).applyMatrix4(mesh.matrixWorld);
-          sx += p.x; sz += p.z; sxx += p.x * p.x; sxz += p.x * p.z;
-          nPts++;
-        }
-      }
-      if (nPts > 20) {
-        const denom = nPts * sxx - sx * sx;
-        if (Math.abs(denom) > 1e-3) {
-          const slope = (nPts * sxz - sx * sz) / denom;
-          // rotateY(+delta) transforms (x, z) -> (x*cos + z*sin, -x*sin + z*cos), so +atan(slope) cancels slope
-          const corr = Math.atan(slope);
-          scene.rotation.y += corr;
-          scene.updateMatrixWorld(true);
-        }
-      }
-
-      // Step 2: Measure dragon sculpture bounds (NOT the stripped 842m SketchUp deck!)
-      const dragonBox = new THREE.Box3();
-      for (const mesh of dragonMeshes) {
-        dragonBox.expandByObject(mesh, true);
-      }
-      if (dragonBox.isEmpty()) throw new Error('dragon_bridge.glb missing dragon sculpture bounds');
-
-      const rawLenX = dragonBox.max.x - dragonBox.min.x;
-      const targetDragonSpan = BRIDGE_LENGTH * 0.96; // 650m dragon across 677m deck approaches
-      const scale = targetDragonSpan / rawLenX;
-      scene.scale.multiplyScalar(scale);
-      scene.updateMatrixWorld(true);
-
-      // Recompute scaled bounds for dragon body + deck reference
-      const scaledDragon = new THREE.Box3();
-      let zSum = 0, zCount = 0;
-      for (const mesh of dragonMeshes) {
-        scaledDragon.expandByObject(mesh, true);
-        if ((mesh.material as THREE.Material) === goldMain) {
-          const pos = mesh.geometry.attributes.position;
-          const step = Math.max(1, Math.floor(pos.count / 600));
-          for (let i = 0; i < pos.count; i += step) {
-            p.fromBufferAttribute(pos, i).applyMatrix4(mesh.matrixWorld);
-            zSum += p.z;
-            zCount++;
-          }
-        }
-      }
-      const centerX = (scaledDragon.min.x + scaledDragon.max.x) * 0.5;
-      const medianZ = zCount > 0 ? zSum / zCount : (scaledDragon.min.z + scaledDragon.max.z) * 0.5;
-
-      // Measure SketchUp deck peak height (Blacktop_New) to align arch feet right onto our roadway deck
-      let deckRefTopY = scaledDragon.min.y + 18.0;
-      if (deckRefMeshes.length > 0) {
-        const refBox = new THREE.Box3();
-        for (const rm of deckRefMeshes) {
-          rm.visible = true;
-          refBox.expandByObject(rm, true);
-          rm.visible = false;
-        }
-        if (!refBox.isEmpty()) {
-          deckRefTopY = refBox.max.y;
-        }
-      }
-
-      scene.position.x -= centerX;
-      scene.position.z -= medianZ;
-      // Seat dragon arch feet cleanly onto bridge piers without protruding below girder into the river
-      scene.position.y += (peakY - 0.5) - deckRefTopY;
-      scene.updateMatrixWorld(true);
-
-      const headBox = new THREE.Box3();
-      for (const hm of headMeshes) headBox.expandByObject(hm, true);
-
-      if (!headBox.isEmpty()) {
-        const jawX = headBox.max.x - 4.0;
-        const jawY = THREE.MathUtils.lerp(headBox.min.y, headBox.max.y, 0.36);
-        const jawZ = (headBox.min.z + headBox.max.z) * 0.5;
-        this.mouthLocalPos.set(jawX, jawY, jawZ);
-        this.mouthLight.position.set(jawX + 12, jawY + 4, jawZ);
-        void deckHeightAtX;
-      }
-
-      // Mount finished GLB dragon and clear temporary fallback
-      this.glbRoot.add(scene);
-      this.fallbackGroup.visible = false;
-      this.fallbackGroup.traverse((o) => {
-        if ((o as THREE.Mesh).geometry) (o as THREE.Mesh).geometry.dispose();
-      });
-      this.fallbackGroup.clear();
-    } catch (err) {
-      console.warn('[DragonBridge] Failed to load dragon_bridge.glb, keeping fallback arches:', err);
+  /** V-shaped steel stay rods between the arches and the median */
+  private buildHangers(hangers: [THREE.Vector3, THREE.Vector3][], deckY: (x: number) => number): void {
+    const up = new THREE.Vector3(0, 1, 0);
+    const byArch = new Map<number, THREE.BufferGeometry[]>();
+    for (const [a, b] of hangers) {
+      const key = a.x < -90 ? -169 : a.x < 114 ? 11 : 162;
+      const d = a.clone().sub(b), len = d.length();
+      const m = new THREE.Matrix4().compose(a.clone().add(b).multiplyScalar(0.5), new THREE.Quaternion().setFromUnitVectors(up, d.normalize()), new THREE.Vector3(1, len, 1));
+      const org = new THREE.Vector3(key, deckY(key), 0);
+      const list = byArch.get(key) ?? [];
+      list.push(detailPart(new THREE.CylinderGeometry(0.075, 0.075, 1, 5, 1, true).applyMatrix4(m).translate(-org.x, -org.y, 0), 0x9aa2a6, 0.6));
+      if (a.z > 0) list.push(detailPart(new THREE.BoxGeometry(0.5, 0.9, 1.3).translate(b.x - org.x, b.y - org.y - 0.1, 0), 0x59636a, 0.4));
+      byArch.set(key, list);
     }
+    for (const [key, parts] of byArch) this.group.add(detailLod(mergeGeometries(parts)!, new THREE.Vector3(key, deckY(key), 0), 1100));
+  }
+
+  /** Satin golden-yellow paint; vertex alpha marks lamps. At night LED colour washes up the tubes from each scale */
+  private makeGoldMaterial(): THREE.MeshStandardMaterial {
+    const mat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.38, metalness: 0.12 });
+    mat.onBeforeCompile = (shader) => {
+      Object.assign(shader.uniforms, this.dragonUniforms);
+      shader.vertexShader = shader.vertexShader
+        .replace('#include <common>', '#include <common>\nattribute vec4 aGold; varying vec4 vGold; varying vec3 vDragP; varying vec3 vDragN;')
+        .replace('#include <begin_vertex>', '#include <begin_vertex>\nvGold = aGold; vDragP = (modelMatrix * vec4(transformed, 1.0)).xyz; vDragN = mat3(modelMatrix) * objectNormal;');
+      shader.fragmentShader = shader.fragmentShader
+        .replace('#include <common>', `#include <common>
+varying vec4 vGold; varying vec3 vDragP; varying vec3 vDragN;
+uniform float uDragonTime, uDragonNight, uDragonFire;
+uniform vec3 uDragonLedA, uDragonLedB;`)
+        .replace('#include <color_fragment>', `#include <color_fragment>
+diffuseColor.rgb *= vGold.rgb * (0.965 + 0.05 * sin(vDragP.x * 0.9 + vDragP.y * 1.7) * sin(vDragP.z * 1.3 + vDragP.y * 0.6));`)
+        .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
+vec3 dN = normalize(vDragN);
+float wave = 0.5 + 0.5 * sin(vDragP.x * 0.012 - uDragonTime * 0.55);
+vec3 led = mix(uDragonLedA, uDragonLedB, wave);
+led = max(led - 0.75 * min(led.r, min(led.g, led.b)), 0.0);
+float lum = dot(vGold.rgb, vec3(0.3, 0.6, 0.1));
+float wash = 0.35 + 0.65 * pow(0.5 + 0.5 * cos(vDragP.x * 0.8378), 2.0);
+float form = 0.45 + 0.35 * abs(dN.z) - 0.25 * dN.y;
+totalEmissiveRadiance += led * uDragonNight * (0.12 + lum) * wash * form * 0.85 * step(vGold.a, 0.1);
+totalEmissiveRadiance += vGold.a > 0.9 ? vec3(0.75, 0.92, 1.0) * uDragonNight * 2.0 : vGold.a > 0.1 ? vec3(1.0, 0.26, 0.04) * uDragonFire : vec3(0.0);`);
+    };
+    return mat;
   }
 
   triggerDragonShow(): void {
@@ -477,16 +320,7 @@ totalEmissiveRadiance += ledCol * uDragonNight * (0.16 + 0.36 * pow(wave, 2.2)) 
     this.dragonUniforms.uDragonLedA.value.copy(this.tmpColor);
     this.dragonUniforms.uDragonLedB.value.copy(this.tmpColor2);
 
-    for (const gm of this.goldMats) {
-      gm.emissive.copy(this.tmpColor);
-      gm.emissiveIntensity = nightFactor * 0.14;
-    }
-
-    if (this.throatMat) {
-      const fireBoost = this.showActive && this.showElapsed < 11 ? 3.8 : 0.35 + nightFactor * 0.85;
-      this.throatMat.emissive.setHex(0xff4a08);
-      this.throatMat.emissiveIntensity = fireBoost;
-    }
+    this.dragonUniforms.uDragonFire.value = this.showActive && this.showElapsed < 11 ? 4 : 0.05 + nightFactor * 0.9;
 
     for (const mesh of this.railingGlowMeshes) {
       const mat = mesh.material as THREE.MeshStandardMaterial;
@@ -636,7 +470,6 @@ totalEmissiveRadiance += ledCol * uDragonNight * (0.16 + 0.36 * pow(wave, 2.2)) 
   }
 
   dispose(): void {
-    this.disposed = true;
     this.group.traverse((obj) => {
       if ((obj as THREE.Mesh).geometry) (obj as THREE.Mesh).geometry.dispose();
     });

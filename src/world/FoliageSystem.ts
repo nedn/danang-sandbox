@@ -2,13 +2,14 @@ import * as THREE from 'three';
 import type { LanduseData, RoadsData } from '../core/types';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { latLonToWorld } from '../core/geo';
-import { Assets, type TreeAsset } from '../render/Assets';
+import { Assets } from '../render/Assets';
 import { quality } from '../render/quality';
-import { sharedUniforms } from '../render/shaderPatches';
 import type { BuildingSystem } from './BuildingSystem';
 import { pointInRing, type TerrainSystem } from './TerrainSystem';
 import type { WaterSystem } from './WaterSystem';
-import type { RoadSystem } from './RoadSystem';
+import { PAVEMENT, type RoadSystem } from './RoadSystem';
+import { StreetProps } from './streetProps';
+import { LEAF_GLOSS, SPECIES, TRANSLUCENCY, impostorMaterials, speciesGeometry, treeMaterial, vegUniforms, type SpeciesName } from './streetTrees';
 
 function seededRand(seed: number): () => number {
   let s = seed >>> 0;
@@ -33,27 +34,9 @@ interface Plant {
   z: number;
   s: number;
   ry: number;
-  kind: 'a' | 'b' | 'palm';
 }
 
-const sway = {
-  uFogSunDir: sharedUniforms.uFogSunDir,
-  uWind: { value: 0 },
-  uFocus: { value: new THREE.Vector3() },
-  uNearA: { value: 0 },
-  uNearB: { value: 0 },
-  uNearP: { value: 0 },
-};
-
-/** Leaves glow when backlit: adds shadow-aware transmission of the sun through foliage */
-const TRANSLUCENCY = /* glsl */ `
-#include <lights_fragment_end>
-#if NUM_DIR_LIGHTS > 0
-{
-  float bl = pow(saturate(dot(-geometryViewDir, directionalLights[0].direction)), 4.0) * 0.78 + 0.20;
-  reflectedLight.directDiffuse += directLight.color * material.diffuseColor * vec3(1.06, 1.0, 0.44) * bl * RECIPROCAL_PI * gLeaf;
-}
-#endif`;
+const sway = { ...vegUniforms, uNearP: { value: 0 } };
 
 /** Keeps distant alpha-tested foliage full instead of dissolving as mip levels average alpha away */
 const ALPHA_MAP = (tint: string, size: number) => /* glsl */ `
@@ -63,187 +46,12 @@ const ALPHA_MAP = (tint: string, size: number) => /* glsl */ `
   diffuseColor.rgb = mix(tc.rgb, tc.rgb * ${tint}, gLeaf) * vTone;
   diffuseColor.rgb = mix(vec3(dot(diffuseColor.rgb, vec3(0.3, 0.6, 0.1))), diffuseColor.rgb, 0.82) * 0.88;`;
 
-const TREE_TINT = { a: 'vec3(0.80, 1.0, 0.72)', b: 'vec3(1.08, 0.98, 0.84)' };
-
-/** Seasonal Da Nang Royal Poinciana (phượng vĩ) flame-tree blossom clusters on ~8% of lowland trees */
-const POINCIANA_MIX = /* glsl */ `
-  {
-    float flw = smoothstep(0.32, 0.72, sin(vT.x * 52.0 + vT.y * 37.0) * sin(vT.x * 23.0 - vT.y * 41.0) * 0.5 + 0.5);
-    vec3 flame = diffuseColor.rgb * vec3(2.25, 0.24, 0.14) + vec3(0.22, 0.018, 0.008) * vBloomH;
-    diffuseColor.rgb = mix(diffuseColor.rgb, flame, vBloom * flw * gLeaf);
-  }`;
-
-function depthFor(patchVertex: (s: string) => string, map: THREE.Texture): THREE.MeshDepthMaterial {
-  const m = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking, map, alphaTest: 0.35, side: THREE.DoubleSide });
-  m.onBeforeCompile = (sh) => {
-    Object.assign(sh.uniforms, sway);
-    sh.vertexShader = patchVertex(sh.vertexShader);
-    sh.fragmentShader = sh.fragmentShader
-      .replace('#include <common>', '#include <common>\nvarying vec2 vT; varying vec3 vTone; varying float vBloom; varying float vBloomH;')
-      .replace('#include <map_fragment>', 'diffuseColor.a = texture2D(map, vT).a;');
-  };
-  return m;
-}
-
-/** Whole-tree billboard choosing one of four baked azimuths, lit with baked normals */
-function impostorMaterials(k: 'a' | 'b', half: number): { mat: THREE.MeshStandardMaterial; depth: THREE.MeshDepthMaterial } {
-  const near = k === 'a' ? 'uNearA' : 'uNearB';
-  const vtx = (src: string) =>
-    src
-      .replace('#include <common>', `#include <common>\nvarying vec2 vT; varying vec3 vTone; varying float vBloom; varying float vBloomH; varying vec3 vR; varying vec3 vU; uniform vec3 uFocus; uniform float ${near};`)
-      .replace(
-        '#include <begin_vertex>',
-        `
-        vec3 ip = instanceMatrix[3].xyz; float is = length(instanceMatrix[1].xyz); float ang = atan(instanceMatrix[2].x, instanceMatrix[2].z);
-        vec3 cr = vec3(viewMatrix[0][0], 0.0, viewMatrix[2][0]); cr /= max(length(cr), 1e-3);
-        vec3 cu = vec3(viewMatrix[0][1], viewMatrix[1][1], viewMatrix[2][1]); vec3 bk = vec3(viewMatrix[0][2], viewMatrix[1][2], viewMatrix[2][2]);
-        vec3 up = normalize(mix(vec3(0.0, 1.0, 0.0), cu, 0.55 * abs(bk.y)));
-        float az = atan(cr.z == 0.0 && cr.x == 0.0 ? 0.0 : -cr.z, cr.x) - ang; float tile = mod(floor(az / 1.5707963 + 0.5), 4.0);
-        vec3 transformed = cr * position.x * ${half.toFixed(3)} + up * (position.y + 1.0) * ${half.toFixed(3)};
-        transformed.x += sin(uTimeW + ip.x * 0.3) * 0.012 * (position.y + 1.0) * ${half.toFixed(2)};
-        if (distance(ip.xz, uFocus.xz) < ${near}) transformed *= 0.0;
-        vec2 q = vec2(position.x * 0.5 + 0.5, 0.5 - position.y * 0.5) * 0.996 + 0.002;
-        vT = vec2(mod(tile, 2.0) * 0.5 + q.x * 0.5, 1.0 - (floor(tile * 0.5) * 0.5 + q.y * 0.5));
-        float h = fract(sin(dot(ip.xz, vec2(12.9898, 78.233))) * 43758.5453);
-        float hb = fract(sin(dot(ip.xz, vec2(39.346, 11.135))) * 43758.5453);
-        // ~8% of lowland park/avenue trees bloom as iconic Da Nang royal poinciana (phượng vĩ)
-        vBloom = step(0.92, hb) * (1.0 - smoothstep(14.0, 26.0, ip.y)) * smoothstep(-0.08, 0.65, position.y);
-        vBloomH = smoothstep(-0.1, 0.7, position.y);
-        vTone = mix(vec3(0.72, 0.78, 0.7), vec3(1.22, 1.12, 0.95), h) * mix(0.62, 1.1, position.y * 0.5 + 0.5);
-        vR = cr; vU = up;`.replace(/uTimeW/g, 'uWind')
-      )
-      .replace('uniform vec3 uFocus;', 'uniform vec3 uFocus; uniform float uWind; uniform vec3 uFogSunDir;')
-      .replace('#include <project_vertex>', 'vec4 mvPosition = viewMatrix * vec4(ip + transformed * is, 1.0); gl_Position = projectionMatrix * mvPosition;')
-      .replace('#include <worldpos_vertex>', '#if defined( USE_ENVMAP ) || defined( DISTANCE ) || defined ( USE_SHADOWMAP ) || defined ( USE_TRANSMISSION ) || NUM_SPOT_LIGHT_COORDS > 0\nvec4 worldPosition = vec4(ip + transformed * is + uFogSunDir * 3.0, 1.0);\n#endif');
-  const map = Assets.tex[`tree_${k}_imp`];
-  const mat = new THREE.MeshStandardMaterial({ map, roughness: 0.74, metalness: 0, alphaTest: 0.33, alphaToCoverage: quality.msaa > 0, side: THREE.DoubleSide });
-  mat.customProgramCacheKey = () => `tree-impostor-${k}`;
-  mat.onBeforeCompile = (sh) => {
-    Object.assign(sh.uniforms, sway, { tN: { value: Assets.tex[`tree_${k}_impn`] } });
-    sh.vertexShader = vtx(sh.vertexShader);
-    sh.fragmentShader = sh.fragmentShader
-      .replace('#include <common>', '#include <common>\nvarying vec2 vT; varying vec3 vTone; varying float vBloom; varying float vBloomH; varying vec3 vR; varying vec3 vU; uniform sampler2D tN; float gLeaf;')
-      .replace('#include <map_fragment>', ALPHA_MAP(TREE_TINT[k], 1024) + POINCIANA_MIX)
-      .replace(
-        '#include <normal_fragment_maps>',
-        'vec3 bn = texture2D(tN, vT).xyz * 2.0 - 1.0; vec3 wn = normalize(vR * bn.x + vU * (bn.y + 0.25) + cross(vR, vU) * max(bn.z, 0.1)); normal = normalize((viewMatrix * vec4(wn, 0.0)).xyz);'
-      )
-      .replace('#include <lights_fragment_end>', TRANSLUCENCY);
-  };
-  const depth = depthFor(vtx, map);
-  depth.customProgramCacheKey = () => `tree-impostor-depth-${k}`;
-  return { mat, depth };
-}
-
-/** Fuller multi-plane leaf clusters surrounding the simplified scanned branches (+ matching phượng vĩ flame blooms) */
-function clusterMaterials(k: 'a' | 'b'): { mat: THREE.MeshStandardMaterial; depth: THREE.MeshDepthMaterial } {
-  const vtx = (src: string) =>
-    src
-      .replace('#include <common>', '#include <common>\nattribute vec3 aC; attribute vec2 aQ; varying vec2 vT; varying vec3 vTone; varying float vBloom; varying float vBloomH; varying vec3 vNw; uniform float uWind; uniform vec3 uFogSunDir;')
-      .replace(
-        '#include <begin_vertex>',
-        `
-        vec3 ip = instanceMatrix[3].xyz;
-        vec3 cr = vec3(viewMatrix[0][0], viewMatrix[1][0], viewMatrix[2][0]), cu = vec3(viewMatrix[0][1], viewMatrix[1][1], viewMatrix[2][1]);
-        float is = length(instanceMatrix[1].xyz); vec3 wc = (instanceMatrix * vec4(aC, 1.0)).xyz;
-        float ro = aQ.y; vec2 pq = mat2(cos(ro), -sin(ro), sin(ro), cos(ro)) * position.xy;
-        wc += vec3(sin(uWind * 1.3 + wc.x * 0.4), sin(uWind * 1.9 + wc.z * 0.5) * 0.4, cos(uWind * 1.1 + wc.z * 0.4)) * 0.045 * is;
-        vec3 wp = wc + (cr * pq.x + cu * pq.y) * position.z * is; vec3 transformed = wp;
-        float hb = fract(sin(dot(ip.xz, vec2(39.346, 11.135))) * 43758.5453);
-        vBloom = step(0.92, hb) * (1.0 - smoothstep(14.0, 26.0, ip.y)) * smoothstep(0.24, 0.72, aQ.x);
-        vBloomH = aQ.x;
-        vT = uv; vNw = normalize(mat3(instanceMatrix) * normal / is + vec3(0.0, 0.28, 0.0)); vTone = vec3(mix(0.64, 1.14, aQ.x));`
-      )
-      .replace('#include <project_vertex>', 'vec4 mvPosition = viewMatrix * vec4(wp, 1.0); gl_Position = projectionMatrix * mvPosition;')
-      .replace('#include <worldpos_vertex>', '#if defined( USE_ENVMAP ) || defined( DISTANCE ) || defined ( USE_SHADOWMAP ) || defined ( USE_TRANSMISSION ) || NUM_SPOT_LIGHT_COORDS > 0\nvec4 worldPosition = vec4(wp + uFogSunDir * 1.3 * is, 1.0);\n#endif');
-  const map = Assets.tex[`tree_${k}_card`];
-  const mat = new THREE.MeshStandardMaterial({ map, roughness: 0.62, metalness: 0, alphaTest: 0.34, alphaToCoverage: quality.msaa > 0, side: THREE.DoubleSide });
-  mat.customProgramCacheKey = () => `tree-cluster-${k}`;
-  mat.onBeforeCompile = (sh) => {
-    Object.assign(sh.uniforms, sway);
-    sh.vertexShader = vtx(sh.vertexShader);
-    sh.fragmentShader = sh.fragmentShader
-      .replace('#include <common>', '#include <common>\nvarying vec2 vT; varying vec3 vTone; varying float vBloom; varying float vBloomH; varying vec3 vNw; float gLeaf;')
-      .replace('#include <map_fragment>', ALPHA_MAP(TREE_TINT[k], 1024) + POINCIANA_MIX)
-      .replace('#include <normal_fragment_maps>', 'normal = normalize((viewMatrix * vec4(vNw + (diffuseColor.rgb - 0.06) * 1.5, 0.0)).xyz);')
-      .replace('#include <lights_fragment_end>', TRANSLUCENCY);
-  };
-  const depth = depthFor(vtx, map);
-  depth.customProgramCacheKey = () => `tree-cluster-depth-${k}`;
-  return { mat, depth };
-}
-
-/** Multi-plane enhanced canopy cluster geometry: adds a cross-offset filler card for lush volume from street level */
-function clusterGeometry(t: TreeAsset): THREE.BufferGeometry {
-  const pos: number[] = [], nrm: number[] = [], uv: number[] = [], c: number[] = [], q: number[] = [], idx: number[] = [];
-  const mean = new THREE.Vector3();
-  t.clusters.forEach((k) => mean.add(new THREE.Vector3(k[0], k[1], k[2])));
-  mean.divideScalar(t.clusters.length);
-  let top = 0;
-  t.clusters.forEach((k) => (top = Math.max(top, k[1])));
-
-  const pushCard = (kx: number, ky: number, kz: number, size: number, tile: number, roll: number, shade: number, n: THREE.Vector3) => {
-    const v = pos.length / 3;
-    for (const [x, y] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) {
-      pos.push(x, y, size);
-      nrm.push(n.x, n.y, n.z);
-      uv.push((tile % 2) * 0.5 + (x * 0.498 + 0.5) * 0.5, 1 - (Math.floor(tile / 2) * 0.5 + (0.5 - y * 0.498) * 0.5));
-      c.push(kx, ky, kz);
-      q.push(shade, roll);
-    }
-    idx.push(v, v + 1, v + 2, v, v + 2, v + 3);
-  };
-
-  t.clusters.forEach((k, i) => {
-    const n = new THREE.Vector3(k[0], k[1], k[2]).sub(mean).normalize();
-    const size = t.card * (0.86 + 0.45 * Math.sqrt(k[3]));
-    const shade = Math.min(1, Math.max(0, (k[1] / top - 0.28) * 1.32));
-    pushCard(k[0], k[1], k[2], size, i % 4, i * 2.4, shade, n);
-    // Secondary offset sub-card on 1 in 4 clusters adds side depth while staying lean on triangle budget
-    if (i % 4 === 0) {
-      const off = size * 0.22;
-      pushCard(
-        k[0] + n.z * off,
-        k[1] + 0.14 * off,
-        k[2] - n.x * off,
-        size * 0.78,
-        (i + 1) % 4,
-        i * 2.4 + 1.18,
-        Math.min(1, shade * 1.08),
-        n
-      );
-    }
-  });
-
-  const g = new THREE.BufferGeometry();
-  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
-  g.setAttribute('normal', new THREE.Float32BufferAttribute(nrm, 3));
-  g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
-  g.setAttribute('aC', new THREE.Float32BufferAttribute(c, 3));
-  g.setAttribute('aQ', new THREE.Float32BufferAttribute(q, 2));
-  g.setIndex(idx);
-  return g;
-}
-
-function woodGeometry(t: TreeAsset): THREE.BufferGeometry {
-  return mergeGeometries(
-    t.wood.map((w) => {
-      const g = new THREE.BufferGeometry();
-      g.setAttribute('position', new THREE.Float32BufferAttribute(w.P, 3));
-      g.setAttribute('normal', new THREE.Float32BufferAttribute(w.N, 3));
-      g.setAttribute('uv', new THREE.Float32BufferAttribute(w.U, 2));
-      g.setIndex(w.I);
-      return g;
-    })
-  )!;
-}
-
 /**
  * Dual-zone pinnate coconut frond atlas (512 x 1024):
  *  - left half u [0, 0.5]: vibrant coastal coconut green live frond w/ pale yellow-green midrib & tapered leaflets
  *  - right half u [0.5, 1.0]: warm dry amber-brown dead-skirt frond hanging beneath the crown
  */
-function frondAtlasTexture(): THREE.CanvasTexture {
+export function frondAtlasTexture(): THREE.CanvasTexture {
   const W = 512, H = 1024;
   const c = document.createElement('canvas');
   c.width = W;
@@ -324,7 +132,7 @@ interface PalmGeometries {
  * - Hanging dead-frond skirt (normals pointing outward from trunk axis)
  * - Hanging green & golden-brown coconut clusters on arching peduncles under the crown
  */
-function palmGeometry(near: boolean): PalmGeometries {
+export function palmGeometry(near: boolean): PalmGeometries {
   const segs = near ? 6 : 2;
   const fronds = near ? 20 : 10;
   const deadFronds = near ? 5 : 3;
@@ -592,66 +400,41 @@ function palmGeometry(near: boolean): PalmGeometries {
   return { trunk: mk(tPos, tNrm, tUv, tIdx), crown: mk(P, N, U, I), coconuts };
 }
 
-function palmMaterials(near: boolean): {
-  trunk: THREE.MeshStandardMaterial;
-  crown: THREE.MeshStandardMaterial;
-  coconut: THREE.MeshStandardMaterial;
-  crownDepth: THREE.MeshDepthMaterial;
-  trunkDepth: THREE.MeshDepthMaterial;
-} {
-  const cull = near ? '' : 'if (distance(instanceMatrix[3].xz, uFocus.xz) < uNearP) transformed *= 0.0;';
+/** Near coconut palms; like every tree they cast their shadow through the impostor */
+function palmMaterials(): { trunk: THREE.MeshStandardMaterial; crown: THREE.MeshStandardMaterial; coconut: THREE.MeshStandardMaterial } {
   const vtx = (src: string) =>
     src
-      .replace('#include <common>', '#include <common>\nvarying vec2 vT; varying vec3 vTone; varying float vBloom; varying float vBloomH; uniform float uWind, uNearP; uniform vec3 uFocus;')
+      .replace('#include <common>', '#include <common>\nvarying vec2 vT; varying vec3 vTone; uniform float uWind; uniform vec3 uFogSunDir;')
       .replace(
         '#include <begin_vertex>',
         `#include <begin_vertex>
         { vec2 ip = instanceMatrix[3].xz; float ht = max(0.0, position.y - 2.0) * 0.012; float out1 = length(position.xz - vec2(1.8, 0.0));
         transformed.x += sin(uWind * 1.1 + ip.x * 0.2) * ht; transformed.y += sin(uWind * 2.3 + position.x * 1.7 + position.z * 2.1 + ip.y) * 0.038 * out1 * step(7.0, position.y);
-        ${cull}
-        vT = uv; vBloom = 0.0; vBloomH = 0.0;
+        vT = uv;
         float h = fract(sin(dot(ip, vec2(12.9898, 78.233))) * 43758.5453);
         vTone = mix(vec3(0.86, 0.92, 0.85), vec3(1.16, 1.10, 0.94), h) * mix(0.80, 1.06, uv.y); }`
-      );
-  const lodTag = near ? 'near' : 'far';
-  const map = frondShared ?? (frondShared = frondAtlasTexture());
-  const crown = new THREE.MeshStandardMaterial({ map, roughness: 0.48, alphaTest: 0.33, alphaToCoverage: quality.msaa > 0, side: THREE.DoubleSide });
-  crown.customProgramCacheKey = () => `palm-crown-${lodTag}`;
-  crown.onBeforeCompile = (sh) => {
-    Object.assign(sh.uniforms, sway);
-    sh.vertexShader = vtx(sh.vertexShader);
-    sh.fragmentShader = sh.fragmentShader
-      .replace('#include <common>', '#include <common>\nvarying vec2 vT; varying vec3 vTone; float gLeaf;')
-      .replace('#include <map_fragment>', ALPHA_MAP('vec3(1.0)', 1024) + ' gLeaf = 1.0;')
-      .replace('#include <lights_fragment_end>', TRANSLUCENCY);
+      )
+      .replace('#include <worldpos_vertex>', '#if defined( USE_ENVMAP ) || defined ( USE_SHADOWMAP ) || NUM_SPOT_LIGHT_COORDS > 0\nvec4 worldPosition = instanceMatrix * vec4(transformed, 1.0); worldPosition.xyz += uFogSunDir * 4.0;\n#endif');
+  const patch = (m: THREE.MeshStandardMaterial, key: string, frag?: (s: string) => string) => {
+    m.customProgramCacheKey = () => key;
+    m.onBeforeCompile = (sh) => {
+      Object.assign(sh.uniforms, sway);
+      sh.vertexShader = vtx(sh.vertexShader);
+      if (frag) sh.fragmentShader = frag(sh.fragmentShader);
+    };
+    return m;
   };
-  const S = Assets.surfaces.palmbark;
-  const trunk = new THREE.MeshStandardMaterial({ map: S.diff, normalMap: S.nor, color: '#bfb09c', roughness: 0.88 });
-  trunk.customProgramCacheKey = () => `palm-trunk-${lodTag}`;
-  trunk.onBeforeCompile = (sh) => {
-    Object.assign(sh.uniforms, sway);
-    sh.vertexShader = vtx(sh.vertexShader);
-  };
-  const coconut = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.52, metalness: 0.04 });
-  coconut.customProgramCacheKey = () => `palm-coconut-${lodTag}`;
-  coconut.onBeforeCompile = (sh) => {
-    Object.assign(sh.uniforms, sway);
-    sh.vertexShader = vtx(sh.vertexShader);
-  };
-  const crownDepth = depthFor(vtx, map);
-  crownDepth.customProgramCacheKey = () => `palm-crown-depth-${lodTag}`;
-  const trunkDepth = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking });
-  trunkDepth.customProgramCacheKey = () => `palm-trunk-depth-${lodTag}`;
-  trunkDepth.onBeforeCompile = (sh) => {
-    Object.assign(sh.uniforms, sway);
-    sh.vertexShader = vtx(sh.vertexShader);
-  };
+  const S = Assets.surfaces.palmbark, map = frondShared ?? (frondShared = frondAtlasTexture());
   return {
-    trunk,
-    crown,
-    coconut,
-    crownDepth,
-    trunkDepth,
+    crown: patch(new THREE.MeshStandardMaterial({ map, roughness: 0.48, alphaTest: 0.33, alphaToCoverage: quality.msaa > 0, side: THREE.DoubleSide }), 'palm-crown', (f) =>
+      f
+        .replace('#include <common>', '#include <common>\nvarying vec2 vT; varying vec3 vTone; float gLeaf;')
+        .replace('#include <map_fragment>', ALPHA_MAP('vec3(1.0)', 1024) + ' gLeaf = 1.0;')
+        .replace('#include <lights_physical_fragment>', LEAF_GLOSS)
+        .replace('#include <lights_fragment_end>', TRANSLUCENCY)
+    ),
+    trunk: patch(new THREE.MeshStandardMaterial({ map: S.diff, normalMap: S.nor, color: '#bfb09c', roughness: 0.88 }), 'palm-trunk'),
+    coconut: patch(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.52, metalness: 0.04 }), 'palm-coconut'),
   };
 }
 let frondShared: THREE.CanvasTexture | null = null;
@@ -692,13 +475,32 @@ function distToSegment(px: number, pz: number, x1: number, z1: number, x2: numbe
   return Math.hypot(px - (x1 + t * dx), pz - (z1 + t * dz));
 }
 
+const REACH: Record<SpeciesName, number> = { bang: 52, phuong: 58, banglang: 46, xacu: 56, jungle: 60, banana: 34, coconut: 66, royal: 60 };
+const NEAR_BIN = 64;
+
+function hashText(t: string): number {
+  let h = 5;
+  for (let i = 0; i < t.length; i++) h = (Math.imul(h, 33) ^ t.charCodeAt(i)) >>> 0;
+  return h;
+}
+
+/** Which tree a street is planted with: Da Nang plants whole streets with one species */
+function streetSpecies(name: string, seed: number): [SpeciesName, SpeciesName] {
+  if (/Võ Nguyên Giáp|Hoàng Sa|Trường Sa/.test(name)) return ['coconut', 'royal'];
+  if (/Nguyễn Văn Linh|Lê Duẩn|Điện Biên Phủ/.test(name)) return ['royal', 'bang'];
+  if (/Bạch Đằng|Trần Hưng Đạo/.test(name)) return ['bang', 'phuong'];
+  if (/Trần Phú|2 Tháng 9|Quang Trung|Hùng Vương/i.test(name)) return ['xacu', 'phuong'];
+  return ([['banglang', 'bang'], ['bang', 'banglang'], ['phuong', 'xacu'], ['xacu', 'bang'], ['banglang', 'phuong']] as [SpeciesName, SpeciesName][])[seed % 5];
+}
+const STREET_SCALE: Record<SpeciesName, number> = { bang: 0.8, phuong: 0.8, banglang: 0.92, xacu: 0.76, jungle: 0.6, banana: 0.9, coconut: 0.85, royal: 0.86 };
+
 export class FoliageSystem {
   readonly group: THREE.Group;
   private treeCount = 0;
-  private palmCount = 0;
-  private streetPropCount = 0;
-  private readonly plants: Record<'a' | 'b' | 'palm', Plant[]> = { a: [], b: [], palm: [] };
-  private readonly nearMeshes: Record<'a' | 'b' | 'palm', THREE.InstancedMesh[]> = { a: [], b: [], palm: [] };
+  private readonly plants = Object.fromEntries(SPECIES.map((s) => [s, [] as Plant[]])) as Record<SpeciesName, Plant[]>;
+  private readonly bins = {} as Record<SpeciesName, Map<number, Plant[]>>;
+  private readonly nearMeshes = {} as Record<SpeciesName, THREE.InstancedMesh[]>;
+  private readonly props: StreetProps;
   private grass!: THREE.InstancedMesh;
   private readonly lastFocus = new THREE.Vector3(1e9, 0, 0);
   private readonly lastGrass = new THREE.Vector3(1e9, 0, 0);
@@ -706,7 +508,7 @@ export class FoliageSystem {
   constructor(
     scene: THREE.Scene,
     private readonly terrain: TerrainSystem,
-    water: WaterSystem,
+    private readonly water: WaterSystem,
     private readonly roads: RoadSystem,
     landuse: LanduseData,
     private readonly buildings: BuildingSystem,
@@ -714,10 +516,11 @@ export class FoliageSystem {
   ) {
     this.group = new THREE.Group();
     this.group.name = 'DaNangFoliage';
+    this.props = new StreetProps(this.group);
 
     const rand = seededRand(202607);
-    const palms: { x: number; y: number; z: number; s: number; ry: number }[] = [];
-    const trees: { x: number; y: number; z: number; s: number; ry: number }[] = [];
+    const put = (k: SpeciesName, x: number, y: number, z: number, s: number) => this.plants[k].push({ x, y, z, s, ry: rand() * Math.PI * 2 });
+    const palms = { length: 0, push: (p: Plant) => (palms.length++, put('coconut', p.x, p.y, p.z, p.s * 0.92)) };
 
     // Precompute airport polygons & runway segments to keep Da Nang Int'l Airport strictly clear of trees!
     const airportPolys = landuse.areas.filter((a) => a.kind === 'airport' && a.polygon.length >= 3);
@@ -733,14 +536,19 @@ export class FoliageSystem {
     }
     const [buddhaX, buddhaZ] = latLonToWorld(16.1003, 108.2778);
 
+    const apBox = airportPolys.map((ap) => {
+      const xs = ap.polygon.map((p) => p[0]), zs = ap.polygon.map((p) => p[1]);
+      return [Math.min(...xs), Math.max(...xs), Math.min(...zs), Math.max(...zs)];
+    });
     const isRestricted = (x: number, z: number): boolean => {
-      if (Math.hypot(x - buddhaX, z - buddhaZ) < 110) return true;
+      if (Math.hypot(x - buddhaX, z - buddhaZ) < 110 || Math.hypot(x - buddhaX + 86, z - buddhaZ - 32) < 52) return true; // statue, pagoda courtyard
       for (const [x1, z1, x2, z2] of runwaySegs) {
         if (distToSegment(x, z, x1, z1, x2, z2) < 170) return true;
       }
       if (x > -3650 && x < -2280 && z > -240 && z < 3850) return true;
-      for (const ap of airportPolys) {
-        if (pointInRing(x, z, ap.polygon)) return true;
+      for (let i = 0; i < airportPolys.length; i++) {
+        const b = apBox[i];
+        if (x >= b[0] && x <= b[1] && z >= b[2] && z <= b[3] && pointInRing(x, z, airportPolys[i].polygon)) return true;
       }
       return false;
     };
@@ -797,375 +605,272 @@ export class FoliageSystem {
       }
     }
 
-    // 2. Tropical broadleaf trees inside OSM parks, grass & forests
+    // 2. Parks and greens: mixed specimen trees with flowering shrubs beneath
     const greenAreas = landuse.areas.filter((a) => a.kind === 'park' || a.kind === 'forest' || a.kind === 'grass');
+    const parkMix: SpeciesName[] = ['xacu', 'bang', 'phuong', 'xacu', 'banglang', 'royal', 'coconut', 'bang'];
+    let parkTrees = 0;
     for (const area of greenAreas) {
-      if (area.polygon.length < 3 || trees.length >= 5200) continue;
+      if (area.polygon.length < 3 || parkTrees >= 5200) continue;
       let x0 = Infinity, x1 = -Infinity, z0 = Infinity, z1 = -Infinity;
       for (const [px, pz] of area.polygon) {
         if (px < x0) x0 = px; if (px > x1) x1 = px;
         if (pz < z0) z0 = pz; if (pz > z1) z1 = pz;
       }
-      const densityDiv = area.kind === 'park' ? 420 : 900;
-      const attempts = Math.min(420, Math.max(8, Math.round(((x1 - x0) * (z1 - z0)) / densityDiv)));
-      for (let i = 0; i < attempts && trees.length < 5200; i++) {
-        const px = x0 + rand() * (x1 - x0);
-        const pz = z0 + rand() * (z1 - z0);
+      const attempts = Math.min(420, Math.max(8, Math.round(((x1 - x0) * (z1 - z0)) / (area.kind === 'park' ? 260 : 700))));
+      for (let i = 0; i < attempts && parkTrees < 5200; i++) {
+        const px = x0 + rand() * (x1 - x0), pz = z0 + rand() * (z1 - z0);
         if (!pointInRing(px, pz, area.polygon) || isRestricted(px, pz)) continue;
         const h = terrain.getTerrainHeight(px, pz);
-        if (h < 0.8 || water.isWater(px, pz) || roads.isOnRoad(px, pz, 4) || this.buildings.getRoofHeight(px, pz) > 0) continue;
-        trees.push({ x: px, y: h - 0.2, z: pz, s: 0.55 + rand() * 0.45, ry: rand() * Math.PI * 2 });
+        if (h < 0.8 || water.isWater(px, pz) || roads.isOnRoad(px, pz, 4) || this.built(px, pz, 3)) continue;
+        parkTrees++;
+        if (area.kind !== 'forest' && rand() < 0.4) this.props.add(rand() < 0.5 ? 'bougain' : 'shrub', { x: px + 2.5, y: terrain.getTerrainHeight(px + 2.5, pz), z: pz, ry: rand() * 6.28, s: 0.8 + rand() * 0.7 });
+        put(area.kind === 'forest' ? 'jungle' : parkMix[Math.floor(rand() * parkMix.length)], px, h - 0.05, pz, 0.7 + rand() * 0.35);
       }
     }
 
-    // 3. Rich lush emerald jungle canopy across Son Tra Peninsula hills & Marble Mountains
+    // 3. Closed canopy across Son Tra Peninsula & Marble Mountains
     const { minX, maxX, minZ, maxZ } = terrain.meta;
-    const parkTrees = trees.length;
-    const forestCap = quality.level === 'high' ? 30000 : quality.level === 'medium' ? 20000 : 11000;
-    for (let i = 0; i < forestCap * 5 && trees.length < forestCap; i++) {
+    const forestCap = quality.level === 'high' ? 38000 : quality.level === 'medium' ? 24000 : 13000;
+    for (let i = 0, n = 0; i < forestCap * 5 && n < forestCap; i++) {
       const px = Math.max(minX + 100, 1200) + rand() * Math.max(100, maxX - 1300);
       const pz = minZ + 200 + rand() * (maxZ - minZ - 400);
       const h = terrain.getTerrainHeight(px, pz);
       if (h < 17 || h > 690 || isRestricted(px, pz) || roads.isOnRoad(px, pz, 6)) continue;
-      trees.push({ x: px, y: h - 1.4, z: pz, s: 0.75 + rand() * 0.6, ry: rand() * Math.PI * 2 });
+      put(rand() < 0.86 ? 'jungle' : 'xacu', px, h - 1.4, pz, 0.85 + rand() * 0.65);
+      n++;
     }
 
-    // Street trees along city avenues
-    for (const r of roadsData?.roads ?? []) {
-      if (!['primary', 'secondary', 'tertiary', 'trunk'].includes(r.cls) || r.bridge) continue;
-      const half = (r.width || 10) / 2 + 2.6;
-      for (let i = 1; i < r.points.length; i++) {
-        const [ax, az] = r.points[i - 1], [bx, bz] = r.points[i];
-        const L = Math.hypot(bx - ax, bz - az);
-        for (let d = 9; d < L - 6; d += 15 + rand() * 6) {
-          for (const sd of [-1, 1]) {
-            if (rand() < 0.3) continue;
-            const x = ax + ((bx - ax) * d) / L - ((bz - az) / L) * sd * half;
-            const z = az + ((bz - az) * d) / L + ((bx - ax) / L) * sd * half;
-            const h = terrain.getTerrainHeight(x, z);
-            if (h < 0.9 || h > 17 || roads.isOnRoad(x, z, 1.2) || isRestricted(x, z) || this.buildings.getRoofHeight(x, z) > 0) continue;
-            this.plants.b.push({ x, y: h - 0.05, z, s: 1.35 + rand() * 0.75, ry: rand() * 6.283, kind: 'b' });
-          }
-        }
-      }
+    if (roadsData) {
+      this.plantStreets(roadsData, put, isRestricted, rand);
+      this.furnishJunctions();
     }
-
-    trees.forEach((t, i) => {
-      const wild = i >= parkTrees;
-      const k = (wild ? i % 3 === 0 : i % 5 !== 0) ? 'b' : 'a';
-      this.plants[k].push({ ...t, s: k === 'b' ? t.s * (wild ? 3.1 : 2.3) : t.s * (wild ? 0.82 : 0.5), kind: k });
+    this.furnishQuay(put, rand);
+    for (const l of roads.lamps) this.props.add('lamp', { x: l.x, y: l.y, z: l.z, ry: l.rotY });
+    roads.poles.forEach((p, i) => {
+      this.props.add('pole', { x: p.x, y: p.y, z: p.z, ry: p.rotY });
+      if (i % 9 === 4) this.props.add('transformer', { x: p.x, y: p.y, z: p.z, ry: p.rotY });
     });
-    for (const p of palms) this.plants.palm.push({ ...p, s: p.s * 0.92, kind: 'palm' });
-    this.treeCount = this.plants.a.length + this.plants.b.length;
-    this.palmCount = palms.length;
+    this.props.build();
 
-    const quad = new THREE.PlaneGeometry(2, 2);
-    const nearCap = quality.nearTrees;
-    for (const k of ['a', 'b'] as const) {
-      const t = Assets.trees[k];
-      const imp = impostorMaterials(k, t.half);
-      this.addFar(quad, imp.mat, imp.depth, this.plants[k], t.half * 2.2, `TreeImpostors_${k}`);
-      const cl = clusterMaterials(k);
-      const S = Assets.surfaces.palmbark;
-      const wood = new THREE.InstancedMesh(woodGeometry(t), new THREE.MeshStandardMaterial({ map: S.diff, normalMap: S.nor, color: '#7d6a55', roughness: 0.92, side: THREE.DoubleSide }), nearCap);
-      const leaves = new THREE.InstancedMesh(clusterGeometry(t), cl.mat, nearCap);
-      leaves.customDepthMaterial = cl.depth;
-      this.addNear(k, [wood, leaves]);
+    for (const k of SPECIES) {
+      const m = new Map<number, Plant[]>();
+      for (const p of this.plants[k]) {
+        const key = Math.floor(p.x / NEAR_BIN) * 4096 + Math.floor(p.z / NEAR_BIN), l = m.get(key);
+        if (l) l.push(p);
+        else m.set(key, [p]);
+      }
+      this.bins[k] = m;
+      if (k !== 'coconut') this.treeCount += this.plants[k].length;
     }
-
-    const farPalm = palmGeometry(false);
-    const nearPalm = palmGeometry(true);
-    const fm = palmMaterials(false);
-    const nm = palmMaterials(true);
-    this.addFar(farPalm.trunk, fm.trunk, fm.trunkDepth, this.plants.palm, 14, 'PalmTrunks');
-    this.addFar(farPalm.crown, fm.crown, fm.crownDepth, this.plants.palm, 14, 'PalmCrowns');
-    const nt = new THREE.InstancedMesh(nearPalm.trunk, nm.trunk, nearCap);
-    const nc = new THREE.InstancedMesh(nearPalm.crown, nm.crown, nearCap);
-    nc.customDepthMaterial = nm.crownDepth;
-    const nearList = [nt, nc];
-    if (nearPalm.coconuts) {
-      const nCoco = new THREE.InstancedMesh(nearPalm.coconuts, nm.coconut, nearCap);
-      nearList.push(nCoco);
+    this.buildImpostors();
+    const tree = treeMaterial(3.6), low = treeMaterial(1.6);
+    for (const k of SPECIES) {
+      if (k === 'coconut') continue;
+      this.addNear(k, [new THREE.InstancedMesh(speciesGeometry(k), k === 'banana' ? low : tree, quality.nearTrees)]);
     }
-    this.addNear('palm', nearList);
-
-    // 4. Instanced Da Nang sidewalk life props (low plastic cà phê tables/stools, umbrellas, riverside bollards & planters)
-    this.buildStreetscapeProps(roadsData, water, isRestricted, rand);
+    const palm = palmGeometry(true), pm = palmMaterials();
+    this.addNear('coconut', [
+      new THREE.InstancedMesh(palm.trunk, pm.trunk, quality.nearTrees),
+      new THREE.InstancedMesh(palm.crown, pm.crown, quality.nearTrees),
+      new THREE.InstancedMesh(palm.coconuts!, pm.coconut, quality.nearTrees),
+    ]);
 
     this.buildGrass();
     scene.add(this.group);
   }
 
-  /**
-   * Adds authentic Da Nang sidewalk life in only 7 batched InstancedMeshes:
-   * - Low Vietnamese plastic cà phê tables & bright red/blue stools under colorful café umbrellas
-   * - Riverside concrete promenade bollards & hexagonal planters with tropical shrub tufts
-   */
-  private buildStreetscapeProps(
-    roadsData: RoadsData | undefined,
-    water: WaterSystem,
-    isRestricted: (x: number, z: number) => boolean,
-    rand: () => number
-  ): void {
-    if (!roadsData) return;
+  /** Any building within `r` of the point? */
+  private built(x: number, z: number, r: number): boolean {
+    for (const [dx, dz] of [[0, 0], [r, 0], [-r, 0], [0, r], [0, -r]]) if (this.buildings.getRoofHeight(x + dx, z + dz) > 0) return true;
+    return false;
+  }
 
-    const tableMats: THREE.Matrix4[] = [];
-    const stoolMats: { m: THREE.Matrix4; c: THREE.Color }[] = [];
-    const umbMats: { m: THREE.Matrix4; c: THREE.Color }[] = [];
-    const bollardMats: THREE.Matrix4[] = [];
-    const planterMats: THREE.Matrix4[] = [];
-    const d = new THREE.Object3D();
-
-    const stoolPalette = [
-      new THREE.Color('#c82822'), // classic Vietnamese red plastic stool
-      new THREE.Color('#1958a8'), // royal blue plastic stool
-      new THREE.Color('#1a7a52'), // emerald green
-      new THREE.Color('#d16b24'), // burnt orange
-    ];
-    const umbrellaPalette = [
-      new THREE.Color('#c9392b'), // terracotta crimson
-      new THREE.Color('#116b52'), // coastal emerald
-      new THREE.Color('#1c4e8a'), // deep navy-cobalt
-      new THREE.Color('#d99c26'), // warm mustard gold
-      new THREE.Color('#e6dfd0'), // resort cream
-      new THREE.Color('#287a8c'), // ocean teal
-    ];
-
-    const tableCap = quality.level === 'high' ? 220 : quality.level === 'medium' ? 140 : 60;
-    const bollardCap = quality.level === 'high' ? 320 : quality.level === 'medium' ? 200 : 80;
-    const planterCap = quality.level === 'high' ? 180 : quality.level === 'medium' ? 110 : 50;
-
-    const clearSpot = (x: number, z: number, roadPad = 1.2): number | null => {
-      if (Math.hypot(x, z) > 2200) return null;
-      if (isRestricted(x, z) || water.isWater(x, z)) return null;
-      if (this.roads.isOnRoad(x, z, roadPad)) return null;
-      if (this.buildings.getRoofHeight(x, z) > 0) return null;
-      const h = this.terrain.getTerrainHeight(x, z);
-      return h > 0.65 && h < 16 ? h : null;
-    };
-
-    for (const r of roadsData.roads) {
-      if (r.bridge || !['primary', 'secondary', 'tertiary'].includes(r.cls)) continue;
-      const name = r.name || '';
-      const isWaterfront = name.includes('Bạch Đằng') || name.includes('Võ Nguyên Giáp') || name.includes('Trần Hưng Đạo');
-      const isCafeStreet = isWaterfront || name.includes('Trần Phú') || name.includes('Nguyễn Văn Linh') || name.includes('Lê Duẩn') || rand() < 0.35;
-      const half = (r.width || 10) * 0.5;
-
+  /** Kerbside trees, pavement trade and the gardens behind the street fronts */
+  private plantStreets(data: RoadsData, put: (k: SpeciesName, x: number, y: number, z: number, s: number) => void, isRestricted: (x: number, z: number) => boolean, rand: () => number): void {
+    const { roads, terrain, water, props } = this;
+    const taken = new Set<number>();
+    const slot = (x: number, z: number) => Math.floor(x / 3) * 16384 + Math.floor(z / 3);
+    for (const p of [...roads.lamps, ...roads.poles]) taken.add(slot(p.x, p.z));
+    const awn = [0xc9392b, 0x116b52, 0x1c4e8a, 0xd99c26, 0xe6dfd0, 0x287a8c], stool = [0xc82822, 0xc82822, 0x1958a8, 0x1a7a52, 0xd16b24];
+    const pick = (a: number[]) => a[Math.floor(rand() * a.length)];
+    let gardens = 0;
+    for (const r of data.roads) {
+      const walk = PAVEMENT[r.cls];
+      if (!walk || r.bridge) continue;
+      const name = r.name ?? '', seed = hashText(name || r.id), [first, second] = streetSpecies(name, seed), major = r.cls !== 'residential';
+      const half = (r.width || 7) / 2, core = Math.hypot(r.points[0][0] - 300, r.points[0][1]) < 5200;
+      const busy = /Bạch Đằng|Trần Phú|Nguyễn Văn Linh|Lê Duẩn|Võ Nguyên Giáp|Hùng Vương|Phan Châu Trinh|An Thượng/.test(name) ? 1 : major ? 0.55 : 0.28;
+      let toStop = 120 + (seed % 300);
       for (let i = 1; i < r.points.length; i++) {
-        const [ax, az] = r.points[i - 1];
-        const [bx, bz] = r.points[i];
-        const L = Math.hypot(bx - ax, bz - az);
-        if (L < 14) continue;
+        const [ax, az] = r.points[i - 1], [bx, bz] = r.points[i], L = Math.hypot(bx - ax, bz - az);
+        if (L < 6) continue;
         const tx = (bx - ax) / L, tz = (bz - az) / L;
-        const ry = Math.atan2(tx, tz);
-
-        // Sidewalk cà phê tables, stools & colorful umbrellas
-        if (isCafeStreet && tableMats.length < tableCap) {
-          for (let s = 10; s < L - 8 && tableMats.length < tableCap; s += isWaterfront ? 22 + rand() * 14 : 34 + rand() * 20) {
-            for (const sd of [-1, 1]) {
-              if (rand() < (isWaterfront ? 0.38 : 0.66)) continue;
-              const off = half + 2.1 + rand() * 0.7;
-              const px = ax + tx * s - tz * sd * off;
-              const pz = az + tz * s + tx * sd * off;
-              const y = clearSpot(px, pz, 1.35);
-              if (y === null) continue;
-
-              d.position.set(px, y, pz);
-              d.rotation.set(0, ry + (rand() - 0.5) * 0.4, 0);
-              d.scale.setScalar(1);
-              d.updateMatrix();
-              tableMats.push(d.matrix.clone());
-
-              // 3–4 tiny plastic stools around table
-              const stools = 3 + (rand() < 0.45 ? 1 : 0);
-              const sCol = stoolPalette[Math.floor(rand() * stoolPalette.length)];
-              for (let k = 0; k < stools; k++) {
-                const a = (k / stools) * Math.PI * 2 + rand() * 0.5;
-                d.position.set(px + Math.cos(a) * 0.58, y, pz + Math.sin(a) * 0.58);
-                d.rotation.set(0, a, 0);
-                d.scale.setScalar(1);
-                d.updateMatrix();
-                stoolMats.push({ m: d.matrix.clone(), c: sCol });
-              }
-
-              // Colorful café umbrella over ~70% of sidewalk tables
-              if (rand() < 0.7) {
-                d.position.set(px + (rand() - 0.5) * 0.15, y, pz + (rand() - 0.5) * 0.15);
-                d.rotation.set((rand() - 0.5) * 0.05, rand() * Math.PI * 2, (rand() - 0.5) * 0.05);
-                d.scale.setScalar(0.92 + rand() * 0.22);
-                d.updateMatrix();
-                umbMats.push({ m: d.matrix.clone(), c: umbrellaPalette[Math.floor(rand() * umbrellaPalette.length)] });
-              }
+        for (const sd of [-1, 1]) {
+          const nx = -tz * sd, nz = tx * sd, face = Math.atan2(-nx, -nz);
+          /** Ground level at a kerb offset, or null where something else already claims the spot */
+          const site = (s: number, off: number, pad: number): [number, number, number] | null => {
+            const x = ax + tx * s + nx * off, z = az + tz * s + nz * off, k = slot(x, z);
+            if (taken.has(k)) return null;
+            const g = terrain.getTerrainHeight(x, z);
+            if (g < 0.8 || g > 17 || roads.onAsphalt(x, z, pad) || this.buildings.getRoofHeight(x, z) > 0 || isRestricted(x, z)) return null; // water is carved below 0.8 m
+            taken.add(k);
+            const top = roads.getRoadHeight(x, z, g);
+            return [x, Math.max(g, top), z];
+          };
+          const gap = major ? 13 : 21;
+          for (let s = 5 + rand() * gap * 0.7; s < L - 4; s += gap * (0.8 + rand() * 0.45)) {
+            if (rand() < (major ? 0.14 : core ? 0.3 : 0.6)) continue;
+            const p = site(s, half + 0.85, 0.6);
+            if (!p) continue;
+            const k = rand() < 0.78 ? first : second;
+            put(k, p[0], p[1] - 0.02, p[2], STREET_SCALE[k] * (major ? 1 : 0.8) * (0.85 + rand() * 0.32));
+            if (core) props.add('pit', { x: p[0], y: p[1], z: p[2], ry: face });
+          }
+          if (core) for (let s = 7 + rand() * 20; s < L - 6; s += 13 + rand() * 24) {
+            if (rand() > busy) continue;
+            const p = site(s, half + 1.75, 1.3);
+            if (!p) continue;
+            const t = rand(), at = { x: p[0], y: p[1], z: p[2] };
+            if (t < 0.42) {
+              props.add('cafe', { ...at, ry: rand() * 6.28, tint: pick(stool) });
+              const q = site(s + 3.1, half + 1.7, 1.3);
+              if (q) props.add('cafe', { x: q[0], y: q[1], z: q[2], ry: rand() * 6.28, tint: pick(stool) });
+              if (rand() < 0.6) props.add('parasol', { ...at, ry: rand(), tint: pick(awn), s: 0.95 + rand() * 0.15 });
+            } else if (t < 0.62) {
+              props.add('cart', { ...at, ry: face + (rand() - 0.5) * 0.2, tint: pick(awn) });
+              const q = site(s + 3.4, half + 1.8, 1.3);
+              if (q) props.add('cafe', { x: q[0], y: q[1], z: q[2], ry: rand() * 6.28, tint: pick(stool) });
+            } else if (t < 0.7) props.add('baskets', { ...at, ry: face });
+            else if (t < 0.78) props.add('bin', { ...at, ry: face });
+            else if (t < 0.92) {
+              props.add('planter', { ...at, ry: 0 });
+              props.add(rand() < 0.6 ? 'bougain' : 'shrub', { ...at, y: p[1] + 0.45, ry: rand() * 6.28, s: 0.85 });
+            } else if (major) props.add('bench', { ...at, ry: face });
+          }
+          if (core && major) for (let s = 11; s < L - 8; s += 48) {
+            const p = site(s, half + 0.35, 0.1);
+            if (p) props.add('flag', { x: p[0], y: p[1], z: p[2], ry: face });
+          }
+          if (core && major && (toStop -= L / 2) < 0 && L > 24) {
+            const p = site(L / 2, half + 1.55, 1);
+            if (p && !this.built(p[0], p[2], 1.2)) {
+              props.add('shelter', { x: p[0], y: p[1], z: p[2], ry: face, tint: pick(awn) });
+              toStop = 420;
             }
           }
-        }
-
-        // Waterfront concrete bollards & hexagonal street planters
-        if (isWaterfront) {
-          for (let s = 4; s < L - 4; s += 8.5) {
-            for (const sd of [-1, 1]) {
-              const off = half + 1.05;
-              const px = ax + tx * s - tz * sd * off;
-              const pz = az + tz * s + tx * sd * off;
-              const y = clearSpot(px, pz, 0.75);
-              if (y === null) continue;
-              if (rand() < 0.26 && planterMats.length < planterCap) {
-                d.position.set(px - tz * sd * 0.6, y, pz + tx * sd * 0.6);
-                d.rotation.set(0, rand() * Math.PI * 2, 0);
-                d.scale.setScalar(0.9 + rand() * 0.24);
-                d.updateMatrix();
-                planterMats.push(d.matrix.clone());
-              } else if (bollardMats.length < bollardCap) {
-                d.position.set(px, y, pz);
-                d.rotation.set(0, 0, 0);
-                d.scale.setScalar(1);
-                d.updateMatrix();
-                bollardMats.push(d.matrix.clone());
-              }
-            }
+          // Back gardens: bananas, almonds and shade trees wherever no house stands
+          if (gardens < 14000) for (let s = 4 + rand() * 12; s < L; s += 9 + rand() * 13) {
+            const off = half + walk + 7 + rand() * 24, x = ax + tx * s + nx * off, z = az + tz * s + nz * off, g = terrain.getTerrainHeight(x, z);
+            if (g < 1 || g > 17 || roads.isOnRoad(x, z, 3.5) || water.isWater(x, z) || isRestricted(x, z) || this.built(x, z, 2.6)) continue;
+            const t = rand();
+            put(t < 0.34 ? 'banana' : t < 0.56 ? 'xacu' : t < 0.74 ? 'bang' : t < 0.84 ? 'coconut' : t < 0.93 ? 'banglang' : 'phuong', x, g - 0.05, z, t < 0.34 ? 0.8 + rand() * 0.5 : 0.45 + rand() * 0.3);
+            gardens++;
           }
         }
       }
-    }
-
-    const addInst = (name: string, geo: THREE.BufferGeometry, mat: THREE.Material, mats: THREE.Matrix4[], colors?: THREE.Color[], cast = true) => {
-      if (!mats.length) return;
-      const m = new THREE.InstancedMesh(geo, mat, mats.length);
-      for (let i = 0; i < mats.length; i++) {
-        m.setMatrixAt(i, mats[i]);
-        if (colors) m.setColorAt(i, colors[i]);
-      }
-      m.instanceMatrix.needsUpdate = true;
-      if (colors && m.instanceColor) m.instanceColor.needsUpdate = true;
-      m.castShadow = cast;
-      m.receiveShadow = true;
-      m.computeBoundingSphere();
-      m.name = name;
-      this.group.add(m);
-      this.streetPropCount += mats.length;
-    };
-
-    // Low stainless/plastic Vietnamese coffee table
-    if (tableMats.length) {
-      const top = new THREE.BoxGeometry(0.62, 0.04, 0.62).translate(0, 0.45, 0);
-      const legs = [
-        new THREE.BoxGeometry(0.035, 0.45, 0.035).translate(-0.26, 0.225, -0.26),
-        new THREE.BoxGeometry(0.035, 0.45, 0.035).translate(0.26, 0.225, -0.26),
-        new THREE.BoxGeometry(0.035, 0.45, 0.035).translate(-0.26, 0.225, 0.26),
-        new THREE.BoxGeometry(0.035, 0.45, 0.035).translate(0.26, 0.225, 0.26),
-      ];
-      addInst('SidewalkTables', mergeGeometries([top, ...legs], false)!, new THREE.MeshStandardMaterial({ color: '#c4c9cf', metalness: 0.62, roughness: 0.34 }), tableMats, undefined, false);
-    }
-
-    // Classic low plastic stools (red/blue/green/orange via instanceColor)
-    if (stoolMats.length) {
-      const seat = new THREE.BoxGeometry(0.28, 0.035, 0.28).translate(0, 0.26, 0);
-      const legs = [
-        new THREE.BoxGeometry(0.03, 0.26, 0.03).translate(-0.11, 0.13, -0.11),
-        new THREE.BoxGeometry(0.03, 0.26, 0.03).translate(0.11, 0.13, -0.11),
-        new THREE.BoxGeometry(0.03, 0.26, 0.03).translate(-0.11, 0.13, 0.11),
-        new THREE.BoxGeometry(0.03, 0.26, 0.03).translate(0.11, 0.13, 0.11),
-      ];
-      addInst(
-        'SidewalkStools',
-        mergeGeometries([seat, ...legs], false)!,
-        new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.42, metalness: 0.05 }),
-        stoolMats.map((s) => s.m),
-        stoolMats.map((s) => s.c),
-        false
-      );
-    }
-
-    // Sidewalk café umbrellas (curved multi-rib canopy + valance skirt + pole)
-    if (umbMats.length) {
-      const pole = new THREE.CylinderGeometry(0.025, 0.032, 2.38, 6).translate(0, 1.19, 0);
-      const base = new THREE.CylinderGeometry(0.24, 0.28, 0.08, 8).translate(0, 0.04, 0);
-      addInst('SidewalkUmbrellaPoles', mergeGeometries([pole, base], false)!, new THREE.MeshStandardMaterial({ color: '#383d42', metalness: 0.65, roughness: 0.38 }), umbMats.map((u) => u.m));
-
-      // Curved scalloped canopy profile via LatheGeometry
-      const pts = [
-        new THREE.Vector2(0.02, 2.48),
-        new THREE.Vector2(0.45, 2.39),
-        new THREE.Vector2(0.95, 2.22),
-        new THREE.Vector2(1.24, 2.02),
-        new THREE.Vector2(1.26, 1.88), // vertical valance skirt
-      ];
-      const canopy = new THREE.LatheGeometry(pts, 8);
-      addInst(
-        'SidewalkUmbrellas',
-        canopy,
-        new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.72, side: THREE.DoubleSide }),
-        umbMats.map((u) => u.m),
-        umbMats.map((u) => u.c)
-      );
-    }
-
-    // Riverside concrete promenade bollards
-    if (bollardMats.length) {
-      const shaft = new THREE.CylinderGeometry(0.11, 0.14, 0.78, 8).translate(0, 0.39, 0);
-      const cap = new THREE.SphereGeometry(0.11, 8, 5, 0, Math.PI * 2, 0, Math.PI * 0.5).translate(0, 0.78, 0);
-      addInst('PromenadeBollards', mergeGeometries([shaft, cap], false)!, new THREE.MeshStandardMaterial({ color: '#aba69c', roughness: 0.86 }), bollardMats);
-    }
-
-    // Hexagonal concrete street planters + miniature tropical shrub foliage tufts
-    if (planterMats.length) {
-      const pot = new THREE.CylinderGeometry(0.56, 0.44, 0.54, 6).translate(0, 0.27, 0);
-      const rim = new THREE.CylinderGeometry(0.61, 0.57, 0.08, 6).translate(0, 0.52, 0);
-      addInst('SidewalkPlanters', mergeGeometries([pot, rim], false)!, new THREE.MeshStandardMaterial({ color: '#9c968b', roughness: 0.88 }), planterMats);
-
-      const tuftParts = [0, Math.PI / 3, (2 * Math.PI) / 3].map((a) =>
-        new THREE.PlaneGeometry(0.95, 0.65).translate(0, 0.80, 0).rotateY(a)
-      );
-      addInst(
-        'PlanterShrubs',
-        mergeGeometries(tuftParts, false)!,
-        new THREE.MeshStandardMaterial({ map: getGrassTexture(), alphaTest: 0.3, side: THREE.DoubleSide, roughness: 0.78, color: '#588234' }),
-        planterMats,
-        undefined,
-        false
-      );
     }
   }
 
-  private addFar(geo: THREE.BufferGeometry, mat: THREE.Material, depth: THREE.Material, list: Plant[], radius: number, name: string): void {
-    const cells = new Map<string, Plant[]>();
-    for (const p of list) {
-      const k = `${Math.floor(p.x / 900)},${Math.floor(p.z / 900)}`;
-      const l = cells.get(k);
-      if (l) l.push(p);
-      else cells.set(k, [p]);
+  /** Mast signals on every approach of the main crossings, enamel name plates on the rest */
+  private furnishJunctions(): void {
+    const done: { x: number; z: number }[] = [], rank = { trunk: 4, primary: 3, secondary: 2, tertiary: 1 } as Record<string, number>;
+    const ground = (x: number, z: number) => {
+      const g = this.terrain.getTerrainHeight(x, z);
+      return Math.max(g, this.roads.getRoadHeight(x, z, g));
+    };
+    for (const j of this.roads.junctions) {
+      if (Math.hypot(j.x - 300, j.z) > 5200) continue;
+      const wide = Math.max(...j.arms.map((a) => a.half)), ranks = j.arms.map((a) => rank[a.cls] ?? 0), streets = new Set(j.arms.map((a) => a.name).filter(Boolean));
+      const lit = ranks.filter((k) => k >= 2).length >= 2 && ranks.filter((k) => k >= 1).length >= 3 && !done.some((d) => Math.hypot(d.x - j.x, d.z - j.z) < 45);
+      if (lit) {
+        done.push(j);
+        for (const a of j.arms) {
+          if (!a.inbound || !rank[a.cls]) continue;
+          const d = wide + 4, x = j.x + a.dx * d + a.dz * (a.half + 0.55), z = j.z + a.dz * d - a.dx * (a.half + 0.55);
+          if (this.roads.onAsphalt(x, z, 0.1)) continue;
+          const s = { x, y: ground(x, z), z, ry: Math.atan2(a.dx, a.dz) };
+          this.props.add('signal', s);
+          this.props.add('lens', s);
+        }
+      }
+      if (streets.size < 2) continue;
+      const seen = new Set<string>();
+      for (const a of j.arms) {
+        if (!a.name || seen.has(a.name) || seen.size > 1) continue;
+        const slot = this.props.nameSlot(a.name), x = j.x + a.dx * (wide + 1.3) + a.dz * (a.half + 0.7), z = j.z + a.dz * (wide + 1.3) - a.dx * (a.half + 0.7);
+        if (slot < 0 || this.roads.onAsphalt(x, z, 0.1) || this.buildings.getRoofHeight(x, z) > 0) continue;
+        seen.add(a.name);
+        const s = { x, y: ground(x, z), z, ry: Math.atan2(-a.dz, a.dx), name: slot };
+        this.props.add('nameplate', s);
+        this.props.add('plate', s);
+      }
     }
-    const d = new THREE.Object3D();
+  }
+
+  /** Railings, lanterns, benches, hedges and shade along the Han River esplanade */
+  private furnishQuay(put: (k: SpeciesName, x: number, y: number, z: number, s: number) => void, rand: () => number): void {
+    this.roads.quay.forEach((q, i) => {
+      const nx = -Math.sin(q.rotY), nz = -Math.cos(q.rotY), at = (d: number, along = 0) => ({ x: q.x + nx * d + nz * along, y: q.y, z: q.z + nz * d - nx * along, ry: q.rotY });
+      if (this.buildings.getRoofHeight(q.x + nx, q.z + nz) > 0) return;
+      this.props.add('rail', at(0.25, 0));
+      if (q.width < 5) return;
+      if (i % 7 === 0) this.props.add('lantern', { ...at(1.1), ry: q.rotY + Math.PI / 2 });
+      if (i % 11 === 4) this.props.add('bench', at(2.3));
+      if (i % 22 === 9) this.props.add('bin', at(1));
+      const inner = q.width - 0.7;
+      if (i % 5 < 3) {
+        this.props.add('hedgeKerb', at(inner));
+        this.props.add(i % 25 < 5 ? 'bougain' : 'hedge', { ...at(inner), y: q.y + 0.1, s: 1 });
+      }
+      if (i % 4 === 1) {
+        const p = at(q.width - 2.2);
+        put((['bang', 'coconut', 'coconut', 'phuong', 'royal'] as const)[Math.floor(i / 4) % 5], p.x, p.y - 0.05, p.z, 0.72 + rand() * 0.25);
+        this.props.add('pit', p);
+      }
+    });
+  }
+
+  private buildImpostors(): void {
+    const { mat, depth } = impostorMaterials(), quad = new THREE.PlaneGeometry(2, 2), d = new THREE.Object3D();
+    const cells = new Map<string, { p: Plant; k: number }[]>();
+    SPECIES.forEach((s, k) => {
+      for (const p of this.plants[s]) {
+        const key = `${Math.floor(p.x / 700)},${Math.floor(p.z / 700)}`, l = cells.get(key);
+        if (l) l.push({ p, k });
+        else cells.set(key, [{ p, k }]);
+      }
+    });
     for (const l of cells.values()) {
-      const m = new THREE.InstancedMesh(geo, mat, l.length);
-      const box = new THREE.Box3();
-      l.forEach((p, i) => {
+      const geo = quad.clone(), kinds = new Float32Array(l.length), m = new THREE.InstancedMesh(geo, mat, l.length), box = new THREE.Box3();
+      l.forEach(({ p, k }, i) => {
         d.position.set(p.x, p.y, p.z);
         d.rotation.set(0, p.ry, 0);
         d.scale.setScalar(p.s);
         d.updateMatrix();
         m.setMatrixAt(i, d.matrix);
+        kinds[i] = k;
         box.expandByPoint(d.position);
       });
-      m.boundingSphere = box.expandByScalar(radius * 1.6).getBoundingSphere(new THREE.Sphere());
+      geo.setAttribute('aS', new THREE.InstancedBufferAttribute(kinds, 1));
+      m.boundingSphere = box.expandByScalar(18).getBoundingSphere(new THREE.Sphere());
       m.customDepthMaterial = depth;
       m.castShadow = true;
       m.receiveShadow = true;
-      m.name = name;
-      this.group.add(m);
+      m.name = 'TreeImpostors';
+      m.renderOrder = 0.4; this.group.add(m);
     }
   }
 
-  private addNear(k: 'a' | 'b' | 'palm', meshes: THREE.InstancedMesh[]): void {
-    meshes.forEach((m, idx) => {
+  private addNear(k: SpeciesName, meshes: THREE.InstancedMesh[]): void {
+    for (const m of meshes) {
       m.count = 0;
-      m.castShadow = !(k === 'palm' && idx === 2);
       m.receiveShadow = true;
       m.frustumCulled = false;
       m.name = `Near_${k}`;
+      m.renderOrder = 0.3; // after buildings, before the ground
       this.group.add(m);
-      this.nearMeshes[k].push(m);
-    });
+    }
+    this.nearMeshes[k] = meshes;
   }
 
   private buildGrass(): void {
@@ -1191,43 +896,51 @@ export class FoliageSystem {
     this.grass.receiveShadow = true;
     this.grass.frustumCulled = false;
     this.grass.name = 'Grass';
+    this.grass.renderOrder = 0.35;
     this.group.add(this.grass);
   }
 
   /** Promotes plants near the camera to full geometry and scatters grass around the viewer */
   update(elapsed: number, camera: THREE.Vector3): void {
     sway.uWind.value = elapsed;
+    this.props.update(camera);
     if (Math.hypot(camera.x - this.lastFocus.x, camera.z - this.lastFocus.z) > 9) {
       this.lastFocus.copy(camera);
+      this.roads.setViewer(camera.x, camera.z);
       sway.uFocus.value.copy(camera);
-      const d = new THREE.Object3D();
-      for (const k of ['a', 'b', 'palm'] as const) {
-        const reach = k === 'palm' ? 78 : k === 'a' ? 62 : 46;
-        const near: { p: Plant; q: number }[] = [];
-        for (const p of this.plants[k]) {
-          const dx = p.x - camera.x, dz = p.z - camera.z;
-          if (dx > reach || dx < -reach || dz > reach || dz < -reach) continue;
-          const q = Math.hypot(dx, dz);
-          if (q < reach) near.push({ p, q });
-        }
-        near.sort((a, b) => a.q - b.q);
-        const cap = quality.nearTrees;
-        const u = k === 'a' ? sway.uNearA : k === 'b' ? sway.uNearB : sway.uNearP;
-        u.value = near.length > cap ? near[cap].q - 0.001 : reach;
-        const count = Math.min(cap, near.length);
-        for (const m of this.nearMeshes[k]) {
-          m.count = count;
-          for (let i = 0; i < count; i++) {
-            const p = near[i].p;
-            d.position.set(p.x, p.y, p.z);
-            d.rotation.set(0, p.ry, 0);
-            d.scale.setScalar(p.s);
-            d.updateMatrix();
-            m.setMatrixAt(i, d.matrix);
+      const d = new THREE.Object3D(), all: { p: Plant; q: number; k: number }[] = [];
+      const high = camera.y - this.terrain.getTerrainHeight(camera.x, camera.z);
+      SPECIES.forEach((s, k) => {
+        const R = REACH[s], n = Math.ceil(R / NEAR_BIN), gx = Math.floor(camera.x / NEAR_BIN), gz = Math.floor(camera.z / NEAR_BIN);
+        vegUniforms.uNear.value[k] = R;
+        if (high < 70) for (let i = -n; i <= n; i++) for (let j = -n; j <= n; j++) {
+          for (const p of this.bins[s].get((gx + i) * 4096 + gz + j) ?? []) {
+            const q = Math.hypot(p.x - camera.x, p.z - camera.z);
+            if (q < R) all.push({ p, q, k });
           }
+        }
+        else vegUniforms.uNear.value[k] = 0;
+      });
+      // One shared budget: the closest trees of any species get real geometry
+      all.sort((a, b) => a.q - b.q);
+      const cap = quality.nearTrees;
+      if (all.length > cap) for (let k = 0; k < SPECIES.length; k++) vegUniforms.uNear.value[k] = Math.min(vegUniforms.uNear.value[k], all[cap].q - 0.001);
+      const counts = SPECIES.map(() => 0);
+      for (const { p, k } of all.slice(0, cap)) {
+        d.position.set(p.x, p.y, p.z);
+        d.rotation.set(0, p.ry, 0);
+        d.scale.setScalar(p.s);
+        d.updateMatrix();
+        for (const m of this.nearMeshes[SPECIES[k]]) m.setMatrixAt(counts[k], d.matrix);
+        counts[k]++;
+      }
+      SPECIES.forEach((s, k) => {
+        for (const m of this.nearMeshes[s]) {
+          m.count = counts[k];
+          m.visible = counts[k] > 0;
           m.instanceMatrix.needsUpdate = true;
         }
-      }
+      });
     }
 
     const cap = this.grass.instanceMatrix.count;
@@ -1264,7 +977,7 @@ export class FoliageSystem {
   }
 
   getStats(): { palms: number; trees: number; streetProps: number } {
-    return { palms: this.palmCount, trees: this.treeCount, streetProps: this.streetPropCount };
+    return { palms: this.plants.coconut.length + this.plants.royal.length, trees: this.treeCount, streetProps: this.props.count };
   }
 
   dispose(): void {

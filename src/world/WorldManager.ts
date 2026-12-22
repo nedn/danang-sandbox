@@ -7,6 +7,7 @@ import { RoadSystem } from './RoadSystem';
 import { BuildingSystem } from './BuildingSystem';
 import { Collision, DECK_CLEARANCE } from './Collision';
 import { FoliageSystem } from './FoliageSystem';
+import { mergeChunks } from '../render/mergeStatic';
 
 export interface WorldStats {
   terrainWidth: number;
@@ -45,10 +46,15 @@ export class WorldManager implements WorldQuery {
     this.collision = new Collision(this.bridgeDecks, this.deckHeight);
     this.sky = new SkySystem(scene);
     this.terrain = new TerrainSystem(scene, data.terrainMeta, data.terrainHeights, data.water, data.landuse);
+    // The ground has the costliest shader and is mostly hidden behind the city: draw it after every other opaque surface
+    this.terrain.mesh.traverse((o) => (o.renderOrder = 0.5));
     this.water = new WaterSystem(scene, this.terrain, data.water, this.sky);
-    this.roads = new RoadSystem(scene, data.roads, this.terrain);
+    this.roads = new RoadSystem(scene, data.roads, this.terrain, data.water);
     this.buildings = new BuildingSystem(scene, data.buildings, this.terrain, data.landuse, data.roads, this.collision, data.water);
     this.foliage = new FoliageSystem(scene, this.terrain, this.water, this.roads, data.landuse, this.buildings, data.roads);
+
+    mergeChunks(this.roads.group);
+    mergeChunks(this.buildings.group);
 
     // Sync initial emissive intensities to default opening time
     const nf = this.sky.getNightFactor();
@@ -95,7 +101,7 @@ export class WorldManager implements WorldQuery {
     const startY = Math.max(1.8, this.terrain.getTerrainHeight(span.x1, span.z1));
     const endY = Math.max(1.8, this.terrain.getTerrainHeight(span.x2, span.z2));
     const base = startY + (endY - startY) * t;
-    const arch = Math.pow(Math.max(0, Math.sin(t * Math.PI)), 0.82);
+    const arch = span.ramp ? THREE.MathUtils.smoothstep(Math.min(t, 1 - t), 0, span.ramp) : Math.pow(Math.max(0, Math.sin(t * Math.PI)), 0.82);
     return base + Math.max(0, span.deckHeight - base) * arch;
   };
 
@@ -196,7 +202,7 @@ export class WorldManager implements WorldQuery {
     const nf = this.sky.getNightFactor();
     this.water.update(clampedDt, this.sky);
     this.roads.update(nf);
-    this.buildings.update(nf);
+    this.buildings.update(nf, camera);
   }
 
   getStats(): WorldStats {

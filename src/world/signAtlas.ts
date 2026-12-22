@@ -1,8 +1,8 @@
 import * as THREE from 'three';
 import { quality } from '../render/quality';
 
-const SIGN_COLS = 2;
-const SIGN_ROWS = 14;
+export const SIGN_COLS = 2;
+export const SIGN_ROWS = 14;
 
 /** Layout (2 x 14) is mirrored in the facade shader. Generic Vietnamese shop signage, painted once and sampled by the facade shader */
 const SIGNS: [string, string, string, string][] = [
@@ -71,7 +71,7 @@ const BLADE_SIGNS: BladeSpec[] = [
 ];
 
 const NAMED_COLS = 4;
-const NAMED_ROWS = 16;
+const NAMED_ROWS = 32;
 const NAMED_PALETTE: [string, string, string][] = [
   ['#132b50', '#f6d680', '#4f8ee0'],
   ['#8f1712', '#ffe9b0', '#ff8c38'],
@@ -99,7 +99,11 @@ function drawWeathering(x: CanvasRenderingContext2D, ox: number, oy: number, cw:
   }
 }
 
+let signAtlas: THREE.CanvasTexture | null = null;
+
+/** Shared by the facade shader and the projecting sign boxes */
 export function buildSignAtlas(): THREE.CanvasTexture {
+  if (signAtlas) return signAtlas;
   const W = 2048, H = 2048;
   const c = document.createElement('canvas');
   c.width = W;
@@ -130,6 +134,65 @@ export function buildSignAtlas(): THREE.CanvasTexture {
     drawWeathering(x, ox, oy, cw, ch, 1000 + i * 37, 80);
   });
   const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.anisotropy = quality.anisotropy;
+  t.addEventListener('dispose', () => (signAtlas = null));
+  signAtlas = t;
+  return t;
+}
+
+/** Four stacked balcony grille patterns (white on transparent, tinted per instance): bars, scrolls, diamonds, slats */
+export function buildGrilleAtlas(): THREE.CanvasTexture {
+  const W = 256, R = 192;
+  const c = document.createElement('canvas');
+  c.width = W;
+  c.height = R * 4;
+  const x = c.getContext('2d')!;
+  x.fillStyle = x.strokeStyle = '#ffffff';
+  for (let i = 0; i < 4; i++) {
+    const y = (3 - i) * R;
+    x.fillRect(0, y + 3, W, 11);
+    x.fillRect(0, y + R - 14, W, 9);
+    x.save();
+    x.beginPath();
+    x.rect(0, y + 3, W, R - 8);
+    x.clip();
+    x.lineWidth = 6;
+    if (i === 0) {
+      for (let k = 0; k < 10; k++) x.fillRect(k * 25.6 + 10, y, 6, R);
+      x.fillRect(0, y + 44, W, 6);
+    } else if (i === 1) {
+      for (let k = 0; k < 4; k++) {
+        const cx = k * 64 + 32;
+        x.fillRect(k * 64 - 3, y, 6, R);
+        for (const [cy, r] of [[58, 24], [104, 20], [148, 24]]) {
+          x.beginPath();
+          x.arc(cx, y + cy, r, 0, 6.29);
+          x.stroke();
+        }
+        x.beginPath();
+        x.arc(cx, y + 104, 7, 0, 6.29);
+        x.fill();
+      }
+      x.fillRect(W - 3, y, 3, R);
+    } else if (i === 2) {
+      for (let k = -4; k < 8; k++) {
+        x.beginPath();
+        x.moveTo(k * 64, y);
+        x.lineTo(k * 64 + R, y + R);
+        x.moveTo(k * 64 + R, y);
+        x.lineTo(k * 64, y + R);
+        x.stroke();
+      }
+    } else {
+      for (let k = 0; k < 6; k++) x.fillRect(0, y + 26 + k * 26, W, 9);
+      x.fillRect(0, y, 10, R);
+      x.fillRect(W / 2, y, 8, R);
+    }
+    x.restore();
+  }
+  const t = new THREE.CanvasTexture(c);
+  t.wrapS = THREE.RepeatWrapping;
   t.colorSpace = THREE.SRGBColorSpace;
   t.anisotropy = quality.anisotropy;
   return t;
@@ -234,13 +297,13 @@ export interface NamedSignAtlas {
 
 /**
  * Dynamic canvas atlas for real OSM building/shop/hotel names (adapted from jeantimex/tokyo signs.js).
- * Painted once during world build (up to 64 distinct short names) so downtown streets display actual Da Nang venues.
+ * Painted once during world build (up to 128 distinct short names) so downtown streets display actual Da Nang venues.
  */
 export function buildNamedSignAtlas(names: string[]): NamedSignAtlas {
   const cols = NAMED_COLS;
   const rows = NAMED_ROWS;
   const cap = cols * rows;
-  const W = 1024, H = 1024;
+  const W = 1024, H = 2048;
   const c = document.createElement('canvas');
   c.width = W;
   c.height = H;

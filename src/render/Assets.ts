@@ -11,25 +11,16 @@ export interface Surface {
   arm: THREE.Texture;
 }
 
-export interface TreeAsset {
-  half: number;
-  card: number;
-  height: number;
-  clusters: [number, number, number, number][];
-  wood: { P: number[]; N: number[]; U: number[]; I: number[] }[];
-}
-
 /** Photographic CC0 surfaces (Poly Haven) and foliage baked from CC0 tree scans */
 export class Assets {
   static surfaces: Record<SurfaceName, Surface>;
-  static trees: Record<'a' | 'b', TreeAsset>;
   static tex: Record<string, THREE.Texture> = {};
 
   static async load(onProgress: (f: number) => void): Promise<void> {
     const loader = new THREE.TextureLoader();
     let done = 0;
     const jobs: Promise<void>[] = [];
-    const total = SURFACES.length * 3 + 7;
+    const total = SURFACES.length * 3 + 4;
     const tick = () => onProgress(++done / total);
 
     const load = async (name: string, srgb: boolean, repeat: boolean): Promise<THREE.Texture> => {
@@ -49,22 +40,9 @@ export class Assets {
         })
       );
     }
-    for (const t of ['tree_a', 'tree_b']) {
-      for (const k of ['imp', 'card', 'impn']) {
-        jobs.push(load(`${t}_${k}`, k !== 'impn', false).then((tx) => void (Assets.tex[`${t}_${k}`] = tx)));
-      }
+    for (const [k, repeat] of [['veg_leaves', false], ['veg_imp', false], ['veg_impn', false], ['veg_bark', true]] as const) {
+      jobs.push(load(k, k !== 'veg_impn', repeat).then((tx) => void (Assets.tex[k] = tx)));
     }
-    jobs.push(
-      fetch('./textures/trees.json')
-        .then((r) => {
-          if (!r.ok) throw new Error(`trees.json: HTTP ${r.status}`);
-          return r.json();
-        })
-        .then((j) => {
-          Assets.trees = j;
-          tick();
-        })
-    );
     await Promise.all(jobs);
     Assets.surfaces = surfaces;
   }

@@ -8,6 +8,8 @@
  * Tool dependencies (install into an isolated scratch folder — not repo package.json):
  *   npm install @gltf-transform/core @gltf-transform/extensions @gltf-transform/functions meshoptimizer sharp
  *
+ * Lady Buddha, dragon-carp and Linh Ung courtyard sculptures are baked separately by scripts/sculpt/build.mjs.
+ *
  * Optional for re-exporting vespa.glb from source:
  *   git clone --depth 1 https://github.com/rtmandreyev/construct.git <scratch>/construct
  *   python3 <scratch>/construct/construct_hologram/cli.py export <scratch>/construct/examples/vespa-gs150/scene.json --wire none --merge --out <raw>/vehicles/vespa_clean.glb

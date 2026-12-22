@@ -196,12 +196,46 @@ function crossing(px: number, pz: number, cx: number, cz: number, a: Pt, b: Pt):
   return t >= 0 && t <= 1 && u >= -1e-6 && u <= 1 + 1e-6 ? t : Infinity;
 }
 
+const BANDS = 256;
+interface BandIndex {
+  z0: number;
+  scale: number;
+  edges: number[][];
+}
+const bandCache = new WeakMap<Pt[], BandIndex>();
+
+/** Edges of a long outline (the river has thousands) sorted into z bands, so a query only visits the few it can cross */
+function bandsOf(ring: Pt[]): BandIndex {
+  let b = bandCache.get(ring);
+  if (b) return b;
+  let z0 = Infinity, z1 = -Infinity;
+  for (const p of ring) {
+    if (p[1] < z0) z0 = p[1];
+    if (p[1] > z1) z1 = p[1];
+  }
+  b = { z0, scale: BANDS / Math.max(1e-6, z1 - z0), edges: Array.from({ length: BANDS + 1 }, () => []) };
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const a = ring[i][1], c = ring[j][1];
+    if (a === c) continue;
+    const from = Math.floor((Math.min(a, c) - z0) * b.scale), to = Math.floor((Math.max(a, c) - z0) * b.scale);
+    for (let k = from; k <= to; k++) b.edges[k].push(i);
+  }
+  bandCache.set(ring, b);
+  return b;
+}
+
 export function pointIn(x: number, z: number, ring: Pt[]): boolean {
   let inside = false;
-  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
-    const [xi, zi] = ring[i];
-    const [xj, zj] = ring[j];
-    if (zi > z !== zj > z && x < ((xj - xi) * (z - zi)) / (zj - zi) + xi) inside = !inside;
+  const cross = (i: number, j: number): void => {
+    const a = ring[i], b = ring[j];
+    if (a[1] > z !== b[1] > z && x < ((b[0] - a[0]) * (z - a[1])) / (b[1] - a[1]) + a[0]) inside = !inside;
+  };
+  if (ring.length > 64) {
+    const b = bandsOf(ring);
+    const l = b.edges[Math.floor((z - b.z0) * b.scale)];
+    if (l) for (const i of l) cross(i, i ? i - 1 : ring.length - 1);
+    return inside;
   }
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) cross(i, j);
   return inside;
 }

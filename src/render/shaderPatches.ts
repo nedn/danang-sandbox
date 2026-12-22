@@ -14,7 +14,37 @@ export const sharedUniforms = {
   uFogSunCol: { value: { x: 0, y: 0, z: 0 } },
   /** x: density per metre, y: inverse scale height, z: time, w: cloud shadow strength */
   uFogParams: { value: { x: 0.00012, y: 0.0016, z: 0, w: 0.5 } },
+  /** Lattice values for dnNoise(): one filtered fetch replaces four hashes */
+  uNoiseTex: { value: buildNoiseLattice() },
 };
+
+function buildNoiseLattice(): THREE.DataTexture {
+  const N = 256;
+  const d = new Uint8Array(N * N);
+  const fract = (v: number) => v - Math.floor(v);
+  for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+    let a = fract(x * 0.1031), b = fract(y * 0.1031), c = a;
+    const k = a * (b + 33.33) + b * (c + 33.33) + c * (a + 33.33);
+    a += k;
+    b += k;
+    c += k;
+    d[y * N + x] = Math.round(fract((a + b) * c) * 255);
+  }
+  const t = new THREE.DataTexture(d, N, N, THREE.RedFormat);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.minFilter = t.magFilter = THREE.LinearFilter;
+  t.unpackAlignment = 1;
+  t.needsUpdate = true;
+  return t;
+}
+
+/** The terrain already sits near the 16 samplers WebGL guarantees, so only roomier GPUs take the textured path */
+export function enableNoiseTexture(renderer: THREE.WebGLRenderer): void {
+  if (renderer.capabilities.maxTextures <= 16) return;
+  const C = THREE.ShaderChunk as unknown as Record<string, string>;
+  if (!C.common.includes(NOISE_DEFINE)) C.common = `${NOISE_DEFINE}\n${C.common}`;
+}
+const NOISE_DEFINE = '#define DN_NOISE_TEX';
 
 export const FOG_GLSL = /* glsl */ `
   uniform vec3 uFogSunDir;
@@ -42,9 +72,30 @@ export const FOG_GLSL = /* glsl */ `
 
 let installed = false;
 
+/**
+ * One transmissive material anywhere in view makes Three.js draw every opaque object a second time into a
+ * refraction buffer (a scooter headlamp lens used to double the whole frame). Such glass is alpha-blended instead.
+ */
+function disableTransmissionPass(): void {
+  Object.defineProperty(THREE.MeshPhysicalMaterial.prototype, 'transmission', {
+    configurable: true,
+    get: () => 0,
+    set(this: THREE.MeshPhysicalMaterial, v: number) {
+      if (!(v > 0)) return;
+      queueMicrotask(() => {
+        if (this.transparent) return;
+        this.transparent = true;
+        this.opacity = Math.min(this.opacity, 1 - 0.75 * v);
+        this.needsUpdate = true;
+      });
+    },
+  });
+}
+
 export function installShaderPatches(): void {
   if (installed) return;
   installed = true;
+  disableTransmissionPass();
 
   const libs = THREE.ShaderLib as unknown as Record<string, { uniforms: Record<string, THREE.IUniform> }>;
   for (const key of Object.keys(libs)) Object.assign(libs[key].uniforms, sharedUniforms);
@@ -130,11 +181,19 @@ float dnHash(vec2 p) {
   p3 += dot(p3, p3.yzx + 33.33);
   return fract((p3.x + p3.y) * p3.z);
 }
+#ifdef DN_NOISE_TEX
+uniform sampler2D uNoiseTex;
+float dnNoise(vec2 p) {
+  vec2 i = floor(p), f = fract(p);
+  return textureLod(uNoiseTex, (i + f * f * (3.0 - 2.0 * f) + 0.5) / 256.0, 0.0).r;
+}
+#else
 float dnNoise(vec2 p) {
   vec2 i = floor(p), f = fract(p);
   f = f * f * (3.0 - 2.0 * f);
   return mix(mix(dnHash(i), dnHash(i + vec2(1, 0)), f.x), mix(dnHash(i + vec2(0, 1)), dnHash(i + vec2(1, 1)), f.x), f.y);
 }
+#endif
 float dnFbm(vec2 p) {
   return dnNoise(p) * 0.5 + dnNoise(p * 2.03 + 17.1) * 0.27 + dnNoise(p * 4.1 + 5.3) * 0.15 + dnNoise(p * 8.3) * 0.08;
 }
