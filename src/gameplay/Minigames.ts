@@ -74,10 +74,10 @@ export const MINIGAME_DEFS: MinigameDef[] = [
     checkpointRadius: 28,
     description: 'Weave through 8 golden buoys underneath Da Nang’s iconic river bridges!',
     startLat: 16.0472,
-    startLon: 108.2290,
+    startLon: 108.2295, // lined up with the open channel east of the Tran Thi Ly pylon
     startHeading: 0,
     waypoints: [
-      { label: 'Tran Thi Ly Approach', lat: 16.0502, lon: 108.2290 },
+      { label: 'Tran Thi Ly Approach', lat: 16.0502, lon: 108.2295 },
       { label: 'East Channel Buoy', lat: 16.0545, lon: 108.2288 },
       { label: 'West Channel Buoy', lat: 16.0578, lon: 108.2271 },
       { label: 'Under Dragon Bridge', lat: 16.06105, lon: 108.2276 },
@@ -199,13 +199,15 @@ export class Minigames {
         const ground = Math.max(0, this.world.getTerrainHeight(x, z));
         y = Math.max(ground + 26, wp.alt ?? 90);
       } else {
+        [x, z] = this.player.clearOfBuildings(x, z);
         y = Math.max(0.2, this.world.getSurfaceHeight(x, z));
       }
       return { x, y, z, label: wp.label };
     });
 
     // Teleport player to start
-    const [sx, sz] = latLonToWorld(def.startLat, def.startLon);
+    let [sx, sz] = latLonToWorld(def.startLat, def.startLon);
+    if (def.mode !== 'boat' && def.mode !== 'plane') [sx, sz] = this.player.clearOfBuildings(sx, sz);
     let sy = Math.max(0.2, this.world.getSurfaceHeight(sx, sz));
     if (def.mode === 'boat') {
       const snapped = this.snapToWater(sx, sz);

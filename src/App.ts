@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { LANDMARKS, latLonToWorld } from './core/geo';
-import type { BridgeDeckSpan, TravelMode, WorldQuery } from './core/types';
+import type { BridgeDeckSpan, MoveQuery, MoveResult, Solid, TravelMode, WorldQuery } from './core/types';
 import { Assets } from './render/Assets';
 import { PostPipeline } from './render/PostPipeline';
 import { quality } from './render/quality';
@@ -61,8 +61,16 @@ class WorldQueryProxy implements WorldQuery {
     return this.target ? this.target.getTerrainHeight(x, z) : 0;
   }
 
-  public getSurfaceHeight(x: number, z: number): number {
-    return this.target ? this.target.getSurfaceHeight(x, z) : 0;
+  public getSurfaceHeight(x: number, z: number, fromY?: number): number {
+    return this.target ? this.target.getSurfaceHeight(x, z, fromY) : 0;
+  }
+
+  public addSolid(solid: Solid): void {
+    this.target?.addSolid(solid);
+  }
+
+  public resolveMove(q: MoveQuery): MoveResult {
+    return this.target ? this.target.resolveMove(q) : { x: q.x1, z: q.z1, hit: false, nx: 0, nz: 0 };
   }
 
   public isWater(x: number, z: number): boolean {
@@ -77,9 +85,10 @@ class WorldQueryProxy implements WorldQuery {
     return this.target ? this.target.getNearestRoadName(x, z) : 'Đà Nẵng';
   }
 
-  public registerBridgeDeck(span: BridgeDeckSpan): void {
-    if (this.target) this.target.registerBridgeDeck(span);
-    else this.pendingDecks.push(span);
+  public registerBridgeDeck(span: BridgeDeckSpan): [number, number] {
+    if (this.target) return this.target.registerBridgeDeck(span);
+    this.pendingDecks.push(span);
+    return [0, Math.hypot(span.x2 - span.x1, span.z2 - span.z1)];
   }
 
   public getTimeOfDay(): number {

@@ -1,10 +1,11 @@
 import * as THREE from 'three';
-import type { BridgeDeckSpan, WorldDataBundle, WorldQuery } from '../core/types';
+import type { BridgeDeckSpan, MoveQuery, MoveResult, Solid, WorldDataBundle, WorldQuery } from '../core/types';
 import { SkySystem } from './SkySystem';
 import { TerrainSystem } from './TerrainSystem';
 import { WaterSystem } from './WaterSystem';
 import { RoadSystem } from './RoadSystem';
 import { BuildingSystem } from './BuildingSystem';
+import { Collision, DECK_CLEARANCE } from './Collision';
 import { FoliageSystem } from './FoliageSystem';
 
 export interface WorldStats {
@@ -31,6 +32,7 @@ export class WorldManager implements WorldQuery {
   readonly buildings: BuildingSystem;
   readonly foliage: FoliageSystem;
   readonly data: WorldDataBundle;
+  private readonly collision: Collision;
 
   private elapsed = 0;
   private readonly viewDir = new THREE.Vector3();
@@ -40,11 +42,12 @@ export class WorldManager implements WorldQuery {
 
   constructor(scene: THREE.Scene, data: WorldDataBundle) {
     this.data = data;
+    this.collision = new Collision(this.bridgeDecks, this.deckHeight);
     this.sky = new SkySystem(scene);
     this.terrain = new TerrainSystem(scene, data.terrainMeta, data.terrainHeights, data.water, data.landuse);
     this.water = new WaterSystem(scene, this.terrain, data.water, this.sky);
     this.roads = new RoadSystem(scene, data.roads, this.terrain);
-    this.buildings = new BuildingSystem(scene, data.buildings, this.terrain, data.landuse, data.roads);
+    this.buildings = new BuildingSystem(scene, data.buildings, this.terrain, data.landuse, data.roads, this.collision);
     this.foliage = new FoliageSystem(scene, this.terrain, this.water, this.roads, data.landuse, this.buildings, data.roads);
 
     // Sync initial emissive intensities to default opening time
@@ -57,7 +60,7 @@ export class WorldManager implements WorldQuery {
     return this.terrain.getTerrainHeight(x, z);
   }
 
-  getSurfaceHeight(x: number, z: number): number {
+  getSurfaceHeight(x: number, z: number, fromY = Infinity): number {
     let h = this.terrain.getTerrainHeight(x, z);
 
     for (let i = 0; i < this.bridgeDecks.length; i++) {
@@ -75,18 +78,22 @@ export class WorldManager implements WorldQuery {
       const pz = span.z1 + dz * ct;
       const perpDist = Math.hypot(x - px, z - pz);
       if (perpDist <= span.width * 0.56) {
-        // Matches @landmarks bridgeArchY(t, startY, endY, peakY) profile cleanly
-        const startY = Math.max(1.8, this.terrain.getTerrainHeight(span.x1, span.z1));
-        const endY = Math.max(1.8, this.terrain.getTerrainHeight(span.x2, span.z2));
-        const base = startY + (endY - startY) * ct;
-        const arch = Math.pow(Math.max(0, Math.sin(ct * Math.PI)), 0.82);
-        const deckY = base + Math.max(0, span.deckHeight - base) * arch;
-        if (deckY > h) h = deckY;
+        const deckY = this.deckHeight(span, ct);
+        if (deckY > h && fromY >= deckY - DECK_CLEARANCE) h = deckY;
       }
     }
 
     return h;
   }
+
+  /** Matches the bridgeArchY(t, startY, endY, peakY) profile the decks are built with */
+  private readonly deckHeight = (span: BridgeDeckSpan, t: number): number => {
+    const startY = Math.max(1.8, this.terrain.getTerrainHeight(span.x1, span.z1));
+    const endY = Math.max(1.8, this.terrain.getTerrainHeight(span.x2, span.z2));
+    const base = startY + (endY - startY) * t;
+    const arch = Math.pow(Math.max(0, Math.sin(t * Math.PI)), 0.82);
+    return base + Math.max(0, span.deckHeight - base) * arch;
+  };
 
   isWater(x: number, z: number): boolean {
     return this.water.isWater(x, z);
@@ -96,13 +103,41 @@ export class WorldManager implements WorldQuery {
     return this.roads.getNearestRoadName(x, z);
   }
 
-  registerBridgeDeck(span: BridgeDeckSpan): void {
+  registerBridgeDeck(span: BridgeDeckSpan): [number, number] {
+    span.rails = this.railExtent(span);
     const existing = this.bridgeDecks.findIndex((b) => b.id === span.id);
     if (existing >= 0) {
       this.bridgeDecks[existing] = span;
     } else {
       this.bridgeDecks.push(span);
     }
+    return span.rails;
+  }
+
+  /** Streets that meet the deck at grade near its ends need a gap in the railing */
+  private railExtent(s: BridgeDeckSpan): [number, number] {
+    const len = Math.hypot(s.x2 - s.x1, s.z2 - s.z1);
+    const ux = (s.x2 - s.x1) / len, uz = (s.z2 - s.z1) / len;
+    const local = ([x, z]: [number, number]) => [(x - s.x1) * ux + (z - s.z1) * uz, (z - s.z1) * ux - (x - s.x1) * uz];
+    let from = 0, to = len;
+    for (const r of this.data.roads.roads) {
+      if (r.cls === 'footway' || r.cls === 'runway') continue;
+      for (let i = 1; i < r.points.length; i++) {
+        const a = local(r.points[i - 1]), b = local(r.points[i]);
+        for (const edge of [-s.width / 2, s.width / 2]) {
+          if (a[1] < edge === b[1] < edge) continue;
+          const along = a[0] + ((b[0] - a[0]) * (edge - a[1])) / (b[1] - a[1]);
+          if (along < 0 || along > len || Math.min(along, len - along) > 60) continue;
+          const out = edge + Math.sign(edge) * 3;
+          const ground = this.terrain.getTerrainHeight(s.x1 + ux * along - uz * out, s.z1 + uz * along + ux * out);
+          if (ground < this.deckHeight(s, along / len) - DECK_CLEARANCE) continue; // passes underneath
+          const gap = (r.width || 7) / 2 + 3;
+          if (along < len / 2) from = Math.max(from, along + gap);
+          else to = Math.min(to, along - gap);
+        }
+      }
+    }
+    return [from, to];
   }
 
   getTimeOfDay(): number {
@@ -134,7 +169,15 @@ export class WorldManager implements WorldQuery {
 
   /** Building roof elevation at a point, or -Infinity outside any footprint */
   getRoofHeight(x: number, z: number): number {
-    return this.buildings.getRoofHeight(x, z);
+    return this.collision.roofAt(x, z);
+  }
+
+  addSolid(solid: Solid): void {
+    this.collision.add(solid);
+  }
+
+  resolveMove(q: MoveQuery): MoveResult {
+    return this.collision.move(q);
   }
 
   update(dt: number, camera: THREE.PerspectiveCamera): void {

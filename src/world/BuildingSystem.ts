@@ -4,7 +4,36 @@ import { latLonToWorld } from '../core/geo';
 import { Assets } from '../render/Assets';
 import { quality } from '../render/quality';
 import { createFacadeMaterial, facadeUniforms } from './facadeMaterial';
+import { pointIn, type Collision } from './Collision';
 import type { TerrainSystem } from './TerrainSystem';
+
+/** Tests whether a real street runs through a footprint (a few mapped buildings overlap one); those must stay drivable */
+function roadCutter(roads: RoadsData): (ring: Pt[]) => boolean {
+  const cells = new Map<string, Pt[]>();
+  for (const r of roads.roads) {
+    if (r.bridge || r.cls === 'service' || r.cls === 'footway') continue;
+    for (let i = 1; i < r.points.length; i++) {
+      const [ax, az] = r.points[i - 1], [bx, bz] = r.points[i];
+      const n = Math.ceil(Math.hypot(bx - ax, bz - az) / 2) || 1;
+      for (let k = 0; k <= n; k++) {
+        const p: Pt = [ax + ((bx - ax) * k) / n, az + ((bz - az) * k) / n];
+        const id = `${Math.floor(p[0] / 40)},${Math.floor(p[1] / 40)}`;
+        const list = cells.get(id);
+        if (list) list.push(p);
+        else cells.set(id, [p]);
+      }
+    }
+  }
+  return (ring) => {
+    const xs = ring.map((p) => p[0]), zs = ring.map((p) => p[1]);
+    for (let gx = Math.floor(Math.min(...xs) / 40); gx <= Math.floor(Math.max(...xs) / 40); gx++) {
+      for (let gz = Math.floor(Math.min(...zs) / 40); gz <= Math.floor(Math.max(...zs) / 40); gz++) {
+        if (cells.get(`${gx},${gz}`)?.some(([x, z]) => pointIn(x, z, ring))) return true;
+      }
+    }
+    return false;
+  };
+}
 
 interface ExclusionZone {
   x: number;
@@ -155,17 +184,17 @@ export class BuildingSystem {
   readonly group = new THREE.Group();
   private readonly chunks = new Map<string, Chunk>();
   private readonly chunkSize = 640;
-  private readonly heightGrid = new Map<number, { ring: Pt[]; top: number }[]>();
   private readonly beaconMat = new THREE.PointsMaterial({ color: new THREE.Color(5, 0.25, 0.12), size: 3.2, sizeAttenuation: true, transparent: true, depthWrite: false });
   private readonly materials: THREE.Material[] = [];
   private buildingCount = 0;
   private infillCount = 0;
 
-  constructor(scene: THREE.Scene, buildingsData: BuildingsData, terrain: TerrainSystem, landuse: LanduseData, roads: RoadsData) {
+  constructor(scene: THREE.Scene, buildingsData: BuildingsData, terrain: TerrainSystem, landuse: LanduseData, roads: RoadsData, private readonly collision: Collision) {
     this.group.name = 'DaNangBuildings';
     const beacons: number[] = [];
     const tint = new THREE.Color();
     const realRings: Pt[][] = [];
+    const onRoad = roadCutter(roads);
 
     for (const b of buildingsData.buildings) {
       if (!b.footprint || b.footprint.length < 3) continue;
@@ -176,7 +205,7 @@ export class BuildingSystem {
       const style: BuildingStyle = b.style in STYLE_ID ? b.style : 'shophouse';
       const useOsm = b.color && /^#[0-9a-fA-F]{6}$/.test(b.color);
       if (useOsm) tint.set(b.color!).lerp(new THREE.Color('#ebe8e0'), 0.3);
-      const top = this.addBuilding(terrain, { ring, height: Math.max(3.2, b.height || 8), style, seed }, useOsm ? tint : null);
+      const top = this.addBuilding(terrain, { ring, height: Math.max(3.2, b.height || 8), style, seed }, useOsm ? tint : null, onRoad(ring));
       if (top !== null && b.height > 55) beacons.push(ring[0][0], top + 2, ring[0][1]);
     }
 
@@ -339,7 +368,7 @@ export class BuildingSystem {
     this.box(b, x, y, z, 1.5, 0.75, 0.9, ax, az, new THREE.Color(0.1, 0.1, 0.1));
   }
 
-  private addBuilding(terrain: TerrainSystem, lot: Lot, override: THREE.Color | null): number | null {
+  private addBuilding(terrain: TerrainSystem, lot: Lot, override: THREE.Color | null, passable = false): number | null {
     let { ring } = lot;
     const { style, seed, height } = lot;
     let cx = 0, cz = 0, minH = Infinity;
@@ -423,20 +452,7 @@ export class BuildingSystem {
       this.roofProps(chunk, ring, cx, cz, topY, A, height, style, seed, s01, wall);
     }
 
-    // Index footprint for camera collision
-    const entry = { ring, top: topY + parapet };
-    let x0 = Infinity, x1 = -Infinity, z0 = Infinity, z1 = -Infinity;
-    for (const [x, z] of ring) {
-      x0 = Math.min(x0, x); x1 = Math.max(x1, x); z0 = Math.min(z0, z); z1 = Math.max(z1, z);
-    }
-    for (let gx = Math.floor(x0 / 40); gx <= Math.floor(x1 / 40); gx++) {
-      for (let gz = Math.floor(z0 / 40); gz <= Math.floor(z1 / 40); gz++) {
-        const key = (gx + 5000) * 10000 + gz + 5000;
-        const list = this.heightGrid.get(key);
-        if (list) list.push(entry);
-        else this.heightGrid.set(key, [entry]);
-      }
-    }
+    this.collision.add({ ring, base: -Infinity, top: topY + parapet, passable });
     this.buildingCount++;
     return topY + parapet;
   }
@@ -557,10 +573,7 @@ export class BuildingSystem {
 
   /** Roof elevation at a point, or -Infinity in the open. Used to keep the camera out of walls. */
   getRoofHeight(x: number, z: number): number {
-    const list = this.heightGrid.get((Math.floor(x / 40) + 5000) * 10000 + Math.floor(z / 40) + 5000);
-    let top = -Infinity;
-    if (list) for (const e of list) if (e.top > top && pointIn(x, z, e.ring)) top = e.top;
-    return top;
+    return this.collision.roofAt(x, z);
   }
 
   update(nightFactor: number): void {
@@ -579,14 +592,4 @@ export class BuildingSystem {
     this.materials.forEach((m) => m.dispose());
     this.beaconMat.dispose();
   }
-}
-
-function pointIn(x: number, z: number, ring: Pt[]): boolean {
-  let inside = false;
-  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
-    const [xi, zi] = ring[i];
-    const [xj, zj] = ring[j];
-    if (zi > z !== zj > z && x < ((xj - xi) * (z - zi)) / (zj - zi) + xi) inside = !inside;
-  }
-  return inside;
 }

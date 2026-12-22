@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { latLonToWorld } from '../core/geo';
+import { solidBox, solidRound } from './solids';
 import type { WorldQuery } from '../core/types';
 import { getGlowSpriteTexture, getTowerGlassTextures, sampleColorPalette } from './landmarkUtils';
 
@@ -79,6 +80,11 @@ export class CityLandmarks {
     const g = new THREE.Group();
     g.position.set(x, baseY, z);
     g.name = 'AdminCenter';
+    solidRound(world, g, 0, 0, 37, -8, 2);
+    // Tower tapers in at the lobby and again toward the crown
+    solidRound(world, g, 0, 0, 26, 0, 9);
+    solidRound(world, g, 0, 0, 21.5, 0, 114);
+    solidRound(world, g, 0, 0, 14, 0, 146);
 
     // Stepped circular waterfront plaza podium (with skirt below terrain)
     const plazaMat = new THREE.MeshStandardMaterial({ color: 0xd9dde2, roughness: 0.78 });
@@ -309,6 +315,11 @@ export class CityLandmarks {
 
     // Iconic front west/east entrance porch, pointed portal arches, & circular Rose Window
     const frontZ = 18.5;
+    solidBox(world, g, 0, -4, 24, 44, -4, 17); // nave, aisles and buttresses
+    solidBox(world, g, 0, -11, 31, 12, -4, 16);
+    solidRound(world, g, 0, -27, 7.2, -4, 16);
+    solidBox(world, g, 0, frontZ, 20.5, 3.6, -4, 18.5);
+    solidBox(world, g, 0, frontZ - 0.6, 10.6, 10.6, 0, 60); // bell tower
     const facade = new THREE.Mesh(new THREE.BoxGeometry(20.5, 18.5, 2.2), pinkMat);
     facade.position.set(0, 9.25, frontZ);
     facade.castShadow = true;
@@ -536,6 +547,7 @@ export class CityLandmarks {
     // Store mouth world position for animated shimmering water arc!
     this.carpMouthWorld.set(x - 10 - 4.7, 11.5, z - 48);
     g.add(statueBase);
+    solidRound(world, statueBase, 0, 0, 6.2, -6, 13);
 
     // Animated water arc particles spraying west from Carp-Dragon mouth into Han River
     const count = 80;
@@ -577,6 +589,8 @@ export class CityLandmarks {
     g.position.set(x, baseY, z);
     g.rotation.y = 0.28; // framed facing Han River & Dragon Bridge
     g.name = 'SunWheel';
+    for (const sx of [-28, 28]) for (const sz of [-19, 19]) solidRound(world, g, sx, sz, 2.2, -4, 9, true);
+    solidBox(world, g, 0, 0, 98, 5, 14, 112, true); // the wheel itself, clear overhead for people on the plaza
 
     // Illuminated concrete circular plaza pedestal (with skirt going below slope)
     const plazaMat = new THREE.MeshStandardMaterial({ color: 0xd0d6de, roughness: 0.78 });
@@ -699,6 +713,9 @@ export class CityLandmarks {
     // Orient Lady Buddha facing Southwest toward My Khe Beach & Dragon Bridge across Da Nang Bay
     g.rotation.y = -Math.PI * 0.36;
     g.name = 'LadyBuddha';
+    solidRound(world, g, 0, 0, 18.5, -20, 10.5);
+    solidRound(world, g, 0, 0, 11, 0, 78);
+    solidBox(world, g, 28, -10, 30, 20, -20, 20);
 
     const stoneMat = new THREE.MeshStandardMaterial({ color: 0xd9d2c5, roughness: 0.82 });
     const petalPinkMat = new THREE.MeshStandardMaterial({ color: 0xf6ecee, roughness: 0.42, metalness: 0.04 });

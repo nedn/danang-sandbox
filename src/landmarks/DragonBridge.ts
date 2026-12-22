@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { latLonToWorld } from '../core/geo';
 import type { WorldQuery } from '../core/types';
+import { solidRound } from './solids';
 import {
   buildBridgeDeck,
   getDragonScaleTexture,
@@ -96,7 +97,7 @@ export class DragonBridge {
     const peakY = Math.max(PEAK_DECK_Y, Math.max(startY, endY) + 4.5);
 
     // Register drivable 6-lane bridge deck aligned to real OSM Cầu Rồng endpoints
-    world.registerBridgeDeck({
+    const rails = world.registerBridgeDeck({
       id: 'dragon-bridge',
       name: 'Cầu Rồng (Dragon Bridge)',
       x1: BRIDGE_X1,
@@ -109,6 +110,7 @@ export class DragonBridge {
 
     // --- Base 6-lane roadway deck, piers, curbs, guardrails ---
     const deck = buildBridgeDeck({
+      rails,
       length: BRIDGE_LENGTH,
       width: BRIDGE_WIDTH,
       startY,
@@ -152,7 +154,7 @@ export class DragonBridge {
     });
 
     // --- 5 Iconic Sinusoidal Golden Steel Dragon Arches ---
-    this.buildDragonBodyAndTail(deckHeightAtX);
+    this.buildDragonBodyAndTail(deckHeightAtX, world);
 
     // --- Expressive Sculpted Dragon Head facing East (+X) ---
     this.buildDragonHead(deckHeightAtX(282));
@@ -235,7 +237,7 @@ export class DragonBridge {
     return h;
   }
 
-  private buildDragonBodyAndTail(deckHeightAtX: (x: number) => number): void {
+  private buildDragonBodyAndTail(deckHeightAtX: (x: number) => number, world: WorldQuery): void {
     const startX = -282;
     const endX = 282;
     const samples = 110;
@@ -363,6 +365,7 @@ export class DragonBridge {
         collar.position.set(footX, footDeckY + 0.3, swayZ + s * 1.9);
         collar.castShadow = true;
         this.group.add(collar);
+        solidRound(world, this.group, footX, swayZ + s * 1.9, 1.15, footDeckY - 1, footDeckY + 6, true);
       }
     }
 

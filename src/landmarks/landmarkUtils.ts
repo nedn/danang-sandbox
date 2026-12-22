@@ -243,6 +243,8 @@ export interface BridgeDeckOptions {
   concreteColor?: number;
   railingColor?: number;
   hasApproachWalls?: boolean;
+  /** Stretch with railings, in meters from the start (default: the whole deck) */
+  rails?: [number, number];
   /** Optional custom profile callback (overrides bridgeArchY if passed) */
   heightAt?: (t: number) => number;
 }
@@ -384,12 +386,14 @@ export function buildBridgeDeck(opts: BridgeDeckOptions): {
     const pts: THREE.Vector3[] = [];
     const curbPts: THREE.Vector3[] = [];
     const ledPts: THREE.Vector3[] = [];
+    const [railFrom, railTo] = (opts.rails ?? [0, length]).map((m) => m / length);
     for (let i = 0; i <= segments; i++) {
+      const rt = railFrom + (railTo - railFrom) * (i / segments);
+      pts.push(new THREE.Vector3(-halfL + rt * length, heightAt(rt) + 1.15, side * (halfW - 0.25)));
+      curbPts.push(new THREE.Vector3(-halfL + rt * length, heightAt(rt) + 0.22, side * (halfW - 0.25)));
       const t = i / segments;
       const x = -halfL + t * length;
       const y = heightAt(t);
-      pts.push(new THREE.Vector3(x, y + 1.15, side * (halfW - 0.25)));
-      curbPts.push(new THREE.Vector3(x, y + 0.22, side * (halfW - 0.25)));
       ledPts.push(new THREE.Vector3(x, y - 0.38, side * (sideW + 0.05)));
     }
     const railCurve = new THREE.CatmullRomCurve3(pts);
@@ -412,12 +416,12 @@ export function buildBridgeDeck(opts: BridgeDeckOptions): {
     railGlowMeshes.push(ledMesh);
 
     // Instanced vertical railing posts
-    const postCount = Math.floor(length / 10) + 1;
+    const postCount = Math.floor(((railTo - railFrom) * length) / 10) + 1;
     const postGeo = new THREE.BoxGeometry(0.16, 1.2, 0.16);
     const posts = new THREE.InstancedMesh(postGeo, railMat, postCount);
     const dummy = new THREE.Object3D();
     for (let p = 0; p < postCount; p++) {
-      const t = p / (postCount - 1);
+      const t = railFrom + ((railTo - railFrom) * p) / (postCount - 1);
       const x = -halfL + t * length;
       const y = heightAt(t);
       dummy.position.set(x, y + 0.58, side * (halfW - 0.25));

@@ -143,18 +143,59 @@ export interface BridgeDeckSpan {
   width: number;
   /** Peak deck height above water (meters) */
   deckHeight: number;
+  /** Railings run between these distances from the start, in meters; set by registerBridgeDeck */
+  rails?: [number, number];
+}
+
+/** Something you cannot move through, as a footprint between two elevations */
+export interface Solid {
+  ring: [number, number][];
+  base: number;
+  top: number;
+  /** Too slim to matter to the camera or crowds (struts, posts) */
+  thin?: boolean;
+  /** Known to roof queries but does not block movement (real roads run through it) */
+  passable?: boolean;
+}
+
+export interface MoveQuery {
+  x0: number;
+  z0: number;
+  x1: number;
+  z1: number;
+  y: number;
+  heading: number;
+  radius: number;
+  /** Circle centres along the heading that make up the body */
+  offsets: readonly number[];
+  /** Whether bridge railings apply */
+  rails: boolean;
+}
+
+export interface MoveResult {
+  x: number;
+  z: number;
+  hit: boolean;
+  /** Direction of the last push away from what was hit */
+  nx: number;
+  nz: number;
 }
 
 /** Shared runtime interface exposed by the world builder to gameplay & landmarks */
 export interface WorldQuery {
   getTerrainHeight(x: number, z: number): number;
-  /** Returns max(terrainHeight, bridgeDeckHeight) for walking/driving on bridges */
-  getSurfaceHeight(x: number, z: number): number;
+  /** Returns max(terrainHeight, bridgeDeckHeight) for walking/driving on bridges; pass `fromY` to ignore decks well overhead */
+  getSurfaceHeight(x: number, z: number, fromY?: number): number;
   isWater(x: number, z: number): boolean;
   /** Building roof elevation at a point, or -Infinity outside any footprint */
   getRoofHeight(x: number, z: number): number;
+  /** Registers something solid that is not one of the generated buildings */
+  addSolid(solid: Solid): void;
+  /** Moves a body, sliding it along walls and bridge railings */
+  resolveMove(q: MoveQuery): MoveResult;
   getNearestRoadName(x: number, z: number): string;
-  registerBridgeDeck(span: BridgeDeckSpan): void;
+  /** Returns the stretch (meters from the start) that has railings; street junctions at the ends are left open */
+  registerBridgeDeck(span: BridgeDeckSpan): [number, number];
   getTimeOfDay(): number;
   setTimeOfDay(hours: number): void;
   /** 0 = day, 1 = full night */

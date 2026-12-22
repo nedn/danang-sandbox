@@ -18,6 +18,15 @@ export interface PlayerState {
   inWater: boolean;
 }
 
+/** Collision shape: circles of `r` spaced along the heading */
+const BODY: Record<TravelMode, { r: number; offsets: number[] }> = {
+  walk: { r: 0.45, offsets: [0] },
+  motorbike: { r: 0.5, offsets: [0.55, -0.55] },
+  car: { r: 1.05, offsets: [1.25, -1.25] },
+  boat: { r: 1.3, offsets: [2, 0, -2] },
+  plane: { r: 5, offsets: [0] },
+};
+
 const WORLD_MIN_X = -5200;
 const WORLD_MAX_X = 9200;
 const WORLD_MIN_Z = -7600;
@@ -113,7 +122,7 @@ export class PlayerController {
   }
 
   public getState(): PlayerState {
-    const surfaceY = this.world.getSurfaceHeight(this.pos.x, this.pos.z);
+    const surfaceY = this.world.getSurfaceHeight(this.pos.x, this.pos.z, this.pos.y);
     return {
       position: this.pos,
       heading: this.heading,
@@ -173,7 +182,9 @@ export class PlayerController {
       this.inWater = false;
     } else {
       // walk / motorbike / car
-      const surfaceY = this.world.getSurfaceHeight(this.pos.x, this.pos.z);
+      if (this.world.getRoofHeight(this.pos.x, this.pos.z) > this.pos.y - 25) [this.pos.x, this.pos.z] = this.clearOfBuildings(this.pos.x, this.pos.z);
+      // Under a bridge you stay under it, unless stepping off a boat
+      const surfaceY = this.world.getSurfaceHeight(this.pos.x, this.pos.z, prevMode === 'boat' ? undefined : this.pos.y);
       if (this.pos.y > surfaceY + 6 && prevMode === 'plane') {
         this.pos.y = Math.max(surfaceY, 0.2);
       } else {
@@ -192,7 +203,7 @@ export class PlayerController {
   }
 
   /** Nudges a spawn point to the nearest spot with open ground around it */
-  private clearOfBuildings(x: number, z: number): [number, number] {
+  public clearOfBuildings(x: number, z: number): [number, number] {
     const open = (px: number, pz: number, r: number) => {
       for (let a = 0; a < 8; a++) if (this.world.getRoofHeight(px + Math.cos(a * 0.785) * r, pz + Math.sin(a * 0.785) * r) > 0) return false;
       return this.world.getRoofHeight(px, pz) <= 0;
@@ -204,6 +215,17 @@ export class PlayerController {
       }
     }
     return [x, z];
+  }
+
+  /** Closest direction to `heading` with a clear run ahead, so auto-run does not start off into a wall */
+  private openHeading(x: number, z: number, heading: number): number {
+    for (let k = 0; k <= 16; k++) {
+      const h = heading + (k % 2 ? 1 : -1) * Math.ceil(k / 2) * (Math.PI / 8);
+      let clear = true;
+      for (let d = 3; clear && d <= 45; d += 3) clear = this.world.getRoofHeight(x + Math.sin(h) * d, z - Math.cos(h) * d) <= 0;
+      if (clear) return h;
+    }
+    return heading;
   }
 
   public teleportTo(landmark: LandmarkPreset, modeOverride?: TravelMode): void {
@@ -225,7 +247,10 @@ export class PlayerController {
     this.vel.set(0, 0, 0);
 
     const targetMode = modeOverride ?? landmark.defaultMode;
-    if (targetMode !== 'plane' && targetMode !== 'boat') [x, z] = this.clearOfBuildings(x, z);
+    if (targetMode !== 'plane' && targetMode !== 'boat') {
+      [x, z] = this.clearOfBuildings(x, z);
+      this.heading = this.openHeading(x, z, this.heading);
+    }
     this.pos.x = x;
     this.pos.z = z;
 
@@ -349,6 +374,35 @@ export class PlayerController {
     this.audio.update(elapsed, this.mode, this.speed, this.pos.x, this.pos.z);
   }
 
+  /** Moves over the ground, sliding along walls and railings. `steered` bodies are also turned to run along what they graze. */
+  private moveTo(x: number, z: number, dt: number, steered: boolean): void {
+    const body = BODY[this.mode];
+    const plane = this.mode === 'plane';
+    const hit = this.world.resolveMove({
+      x0: this.pos.x, z0: this.pos.z, x1: x, z1: z, y: this.pos.y,
+      heading: this.heading, radius: body.r, offsets: body.offsets, rails: !plane,
+    });
+    const mx = x - this.pos.x, mz = z - this.pos.z;
+    const len = Math.hypot(mx, mz);
+    this.pos.x = hit.x;
+    this.pos.z = hit.z;
+    if (!hit.hit || len < 1e-5) return;
+
+    const into = -(mx * hit.nx + mz * hit.nz) / len; // 1 = head-on, 0 = scraping along
+    if (into <= 0) return;
+    const headOn = into > 0.85;
+    if (!plane) this.speed *= Math.exp(-dt * (headOn ? 30 : into * into * 6));
+    if (!steered || this.speed < 0 || (headOn && !plane)) return;
+
+    let tx = -hit.nz, tz = hit.nx;
+    const along = mx * tx + mz * tz;
+    if (Math.abs(along) > len * 0.05 ? along < 0 : this.steerSmoothed < 0) {
+      tx = -tx;
+      tz = -tz;
+    }
+    this.heading = lerpAngle(this.heading, Math.atan2(tx, -tz), Math.min(1, dt * (plane ? 5 : 4)));
+  }
+
   /** Eases toward the chosen auto-run speed; also recovers from being knocked backwards by a shoreline */
   private approachCruise(cruise: number, accel: number, dt: number): void {
     const d = cruise - this.speed;
@@ -365,21 +419,19 @@ export class PlayerController {
     if (cruise !== null) {
       this.heading += turn * 2.4 * dt;
       this.approachCruise(cruise, 14, dt);
-      this.pos.x += Math.sin(this.heading) * this.speed * dt;
-      this.pos.z -= Math.cos(this.heading) * this.speed * dt;
+      this.moveTo(this.pos.x + Math.sin(this.heading) * this.speed * dt, this.pos.z - Math.cos(this.heading) * this.speed * dt, dt, true);
     } else if (moveLen > 0.01) {
       const nx = moveX / moveLen;
       const nz = moveZ / moveLen;
       const targetHeading = Math.atan2(nx, -nz);
       this.heading = lerpAngle(this.heading, targetHeading, Math.min(1, dt * 12));
       this.speed += (maxSpeed - this.speed) * Math.min(1, dt * 10);
-      this.pos.x += nx * this.speed * dt;
-      this.pos.z += nz * this.speed * dt;
+      this.moveTo(this.pos.x + nx * this.speed * dt, this.pos.z + nz * this.speed * dt, dt, false);
     } else {
       this.speed *= Math.exp(-dt * 12);
     }
 
-    const surfaceY = this.world.getSurfaceHeight(this.pos.x, this.pos.z);
+    const surfaceY = this.world.getSurfaceHeight(this.pos.x, this.pos.z, this.pos.y);
     const overWater = this.world.isWater(this.pos.x, this.pos.z) && surfaceY < 0.25;
     this.inWater = overWater;
 
@@ -445,18 +497,17 @@ export class PlayerController {
     const fz = -Math.cos(this.heading);
     const nextX = this.pos.x + fx * this.speed * dt;
     const nextZ = this.pos.z + fz * this.speed * dt;
-    const nextSurf = this.world.getSurfaceHeight(nextX, nextZ);
+    const nextSurf = this.world.getSurfaceHeight(nextX, nextZ, this.pos.y);
 
     // Gentle nudge against deep water unless driving across a registered bridge deck
     const deepWater = this.world.isWater(nextX, nextZ) && nextSurf < -0.05;
     if (deepWater) {
       this.speed *= 0.65;
     } else {
-      this.pos.x = nextX;
-      this.pos.z = nextZ;
+      this.moveTo(nextX, nextZ, dt, true);
     }
 
-    const surfaceY = Math.max(0.05, this.world.getSurfaceHeight(this.pos.x, this.pos.z));
+    const surfaceY = Math.max(0.05, this.world.getSurfaceHeight(this.pos.x, this.pos.z, this.pos.y));
     if (this.grounded) {
       const slope = (surfaceY - this.pos.y) / Math.max(0.5, Math.abs(this.speed) * dt + 0.5);
       this.pos.y += (surfaceY - this.pos.y) * Math.min(1, dt * 18);
@@ -508,16 +559,15 @@ export class PlayerController {
     const fz = -Math.cos(this.heading);
     const nextX = this.pos.x + fx * this.speed * dt;
     const nextZ = this.pos.z + fz * this.speed * dt;
-    const nextSurf = this.world.getSurfaceHeight(nextX, nextZ);
+    const nextSurf = this.world.getSurfaceHeight(nextX, nextZ, this.pos.y);
 
     if (this.world.isWater(nextX, nextZ) && nextSurf < -0.05) {
       this.speed *= -0.25;
     } else {
-      this.pos.x = nextX;
-      this.pos.z = nextZ;
+      this.moveTo(nextX, nextZ, dt, true);
     }
 
-    const surfaceY = Math.max(0.05, this.world.getSurfaceHeight(this.pos.x, this.pos.z));
+    const surfaceY = Math.max(0.05, this.world.getSurfaceHeight(this.pos.x, this.pos.z, this.pos.y));
     const prevY = this.pos.y;
     this.pos.y += (surfaceY - this.pos.y) * Math.min(1, dt * 16);
     this.grounded = true;
@@ -554,14 +604,12 @@ export class PlayerController {
     const nextTerrain = this.world.getTerrainHeight(nextX, nextZ);
     const canSail = this.world.isWater(nextX, nextZ) || nextTerrain <= 0.35;
     if (canSail) {
-      this.pos.x = nextX;
-      this.pos.z = nextZ;
+      this.moveTo(nextX, nextZ, dt, true);
     } else {
       // Slide cleanly along the riverbank/shoreline
       const canX = this.world.isWater(nextX, this.pos.z) || this.world.getTerrainHeight(nextX, this.pos.z) <= 0.35;
       const canZ = this.world.isWater(this.pos.x, nextZ) || this.world.getTerrainHeight(this.pos.x, nextZ) <= 0.35;
-      if (canX) this.pos.x = nextX;
-      if (canZ) this.pos.z = nextZ;
+      this.moveTo(canX ? nextX : this.pos.x, canZ ? nextZ : this.pos.z, dt, false);
       this.speed *= 0.8;
     }
 
@@ -622,7 +670,9 @@ export class PlayerController {
       this.pos.y += this.verticalSpeed * dt;
 
       // Gentle auto-recovery above mountains, bridges, and East Sea
-      const safeFloor = Math.max(terrainY + 5.5, 4.5);
+      const roofY = this.world.getRoofHeight(this.pos.x, this.pos.z);
+      const overRoof = roofY > terrainY && this.pos.y > roofY - 8;
+      const safeFloor = Math.max(overRoof ? roofY + 3 : terrainY + 5.5, 4.5);
       if (this.pos.y < safeFloor) {
         this.pos.y += (safeFloor - this.pos.y) * Math.min(1, dt * 8);
         if (this.verticalSpeed < 2) this.verticalSpeed = 4;
@@ -635,8 +685,7 @@ export class PlayerController {
 
     const fx = Math.sin(this.heading);
     const fz = -Math.cos(this.heading);
-    this.pos.x += fx * this.speed * dt;
-    this.pos.z += fz * this.speed * dt;
+    this.moveTo(this.pos.x + fx * this.speed * dt, this.pos.z + fz * this.speed * dt, dt, true);
 
     this.inWater = false;
     this.leanAngle = this.grounded ? 0 : -this.steerSmoothed * 0.52;

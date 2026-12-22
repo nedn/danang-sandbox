@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { latLonToWorld } from '../core/geo';
 import type { WorldQuery } from '../core/types';
+import { solidBox, solidRound } from './solids';
 import { buildBridgeDeck, sampleColorPalette } from './landmarkUtils';
 
 const TRAN_THI_LY_PALETTE = [
@@ -137,7 +138,7 @@ export class HanRiverBridges {
     const endY = Math.max(1.8, world.getTerrainHeight(x2, z2));
     const peakY = Math.max(15.5, Math.max(startY, endY) + 5.0);
 
-    world.registerBridgeDeck({
+    const rails = world.registerBridgeDeck({
       id: 'han-river-bridge',
       name: 'Cầu Sông Hàn (Han River Swing Bridge)',
       x1,
@@ -149,6 +150,7 @@ export class HanRiverBridges {
     });
 
     const deck = buildBridgeDeck({
+      rails,
       length,
       width,
       startY,
@@ -187,6 +189,8 @@ export class HanRiverBridges {
       leg.castShadow = true;
       towerGroup.add(leg);
     }
+    g.add(towerGroup);
+    for (const s of [-1, 1]) solidRound(world, towerGroup, 0, s * 4.2, 1.5, -1, pylonH, true);
     // Cross-beams + glowing cyan ring accents
     for (const hy of [14, 26, 33.5]) {
       const wSpan = 8.4 - (hy / pylonH) * 4.2;
@@ -215,7 +219,6 @@ export class HanRiverBridges {
       }
     }
     towerGroup.add(this.makeCableBundle(pairs, 0.14, this.hanCableMat));
-    g.add(towerGroup);
     this.group.add(g);
   }
 
@@ -241,7 +244,7 @@ export class HanRiverBridges {
     const endY = Math.max(1.8, world.getTerrainHeight(x2, z2));
     const peakY = Math.max(16.5, Math.max(startY, endY) + 5.5);
 
-    world.registerBridgeDeck({
+    const rails = world.registerBridgeDeck({
       id: 'tran-thi-ly-bridge',
       name: 'Cầu Trần Thị Lý (Tran Thi Ly Bridge)',
       x1,
@@ -253,6 +256,7 @@ export class HanRiverBridges {
     });
 
     const deck = buildBridgeDeck({
+      rails,
       length,
       width,
       startY,
@@ -285,6 +289,7 @@ export class HanRiverBridges {
     // Massive west concrete support abutment under the pylon legs
     const pedestal = new THREE.Mesh(new THREE.BoxGeometry(22, 14, legSplitZ * 2.4), pylonMat);
     pedestal.position.set(pylonBaseX + 2, 2.5, 0);
+    solidBox(world, g, pylonBaseX + 2, 0, 22, legSplitZ * 2.4, -5, 8, true);
     pedestal.castShadow = true;
     pedestal.receiveShadow = true;
     g.add(pedestal);
@@ -383,7 +388,7 @@ export class HanRiverBridges {
     const endY = Math.max(1.8, world.getTerrainHeight(x2, z2));
     const peakY = Math.max(26.0, Math.max(startY, endY) + 12.0);
 
-    world.registerBridgeDeck({
+    const rails = world.registerBridgeDeck({
       id: 'thuan-phuoc-bridge',
       name: 'Cầu Thuận Phước (Thuan Phuoc Bridge)',
       x1,
@@ -395,6 +400,7 @@ export class HanRiverBridges {
     });
 
     const deck = buildBridgeDeck({
+      rails,
       length,
       width,
       startY,
@@ -429,6 +435,7 @@ export class HanRiverBridges {
       for (const sz of [-1, 1]) {
         const leg = new THREE.Mesh(new THREE.BoxGeometry(5.6, towerTopY, 4.4), towerMat);
         leg.position.set(tx, towerTopY / 2, sz * halfSpanZ);
+        solidBox(world, g, tx, sz * halfSpanZ, 5.6, 4.4, 0, towerTopY, true);
         leg.castShadow = true;
         g.add(leg);
 

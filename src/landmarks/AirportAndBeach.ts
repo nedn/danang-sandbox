@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { solidBox, solidRound } from './solids';
 import { latLonToWorld } from '../core/geo';
 import type { RoadsData, WorldQuery } from '../core/types';
 import { getTowerGlassTextures } from './landmarkUtils';
@@ -46,6 +47,7 @@ export class AirportAndBeach {
     const termY = Math.max(2.0, world.getTerrainHeight(termX, termZ));
     const termGroup = new THREE.Group();
     termGroup.position.set(termX, termY, termZ);
+    solidBox(world, termGroup, 0, 0, 58, 290, -4, 15);
 
     const concreteMat = new THREE.MeshStandardMaterial({ color: 0xdfe4ea, roughness: 0.72 });
     const silverMat = new THREE.MeshStandardMaterial({ color: 0xcbd4de, metalness: 0.72, roughness: 0.28 });
@@ -114,6 +116,7 @@ export class AirportAndBeach {
     const atcY = Math.max(2.0, world.getTerrainHeight(atcX, atcZ));
     const atc = new THREE.Group();
     atc.position.set(atcX, atcY, atcZ);
+    solidRound(world, atc, 0, 0, 5, -4, 56);
 
     const shaft = new THREE.Mesh(new THREE.CylinderGeometry(3.2, 5.2, 42, 12), concreteMat);
     shaft.position.y = 21;
