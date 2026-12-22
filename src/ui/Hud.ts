@@ -1,4 +1,6 @@
 import { LANDMARKS, worldToLatLon } from '../core/geo';
+import { isMobile } from '../core/device';
+import { SPEED_LEVELS, speedFor, type SpeedLevel } from '../core/speeds';
 import type { LandmarkPreset, TravelMode, WorldDataBundle, WorldQuery } from '../core/types';
 import { MINIGAME_DEFS, type MinigameHudState, type MinigameId } from '../gameplay/Minigames';
 import type { PlayerState } from '../gameplay/PlayerController';
@@ -15,6 +17,7 @@ export interface HudCallbacks {
   onToggleAudio(): boolean;
   onTriggerDragonShow(): void;
   onCycleCamera(): CameraMode;
+  onSpeedSelect(level: SpeedLevel): void;
 }
 
 const SPEAKER_ON_SVG = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#f1f5f9" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" fill="#f1f5f9"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>`;
@@ -76,6 +79,11 @@ export class HudController {
   private readonly toastHost: HTMLElement;
   public readonly minimap: Minimap;
 
+  private speedBtn: HTMLButtonElement | null = null;
+  private speedMenu: HTMLElement | null = null;
+  private speedLevel: SpeedLevel = 'full';
+  private travelMode: TravelMode | null = null;
+
   private lastHudRefresh = 0;
 
   constructor(callbacks: HudCallbacks) {
@@ -83,6 +91,7 @@ export class HudController {
 
     this.root = document.createElement('div');
     this.root.className = 'dn-hud';
+    document.body.classList.toggle('dn-mobile', isMobile);
     document.body.appendChild(this.root);
 
     // Loading Screen
@@ -291,6 +300,7 @@ export class HudController {
     });
     this.camBtn.classList.add('dn-cam-pill');
     bottomRow.appendChild(this.camBtn);
+    if (isMobile) this.buildSpeedMenu(bottomRow);
 
     window.addEventListener('keydown', this.handleGlobalKey);
   }
@@ -310,7 +320,59 @@ export class HudController {
     this.minimap.setMapData(data, world);
   }
 
+  /** Auto-run speed picker (touch devices only) */
+  private buildSpeedMenu(parent: HTMLElement): void {
+    const wrap = document.createElement('div');
+    wrap.className = 'dn-speed-control dn-interactive';
+    this.speedMenu = document.createElement('div');
+    this.speedMenu.className = 'dn-glass dn-speed-menu';
+    this.speedBtn = this.makeBtn('', () => this.toggleSpeedMenu());
+    this.speedBtn.setAttribute('aria-haspopup', 'true');
+    wrap.append(this.speedMenu, this.speedBtn);
+    parent.appendChild(wrap);
+    document.addEventListener('pointerdown', this.handleOutsideSpeedMenu);
+  }
+
+  private toggleSpeedMenu(force?: boolean): void {
+    const open = this.speedMenu?.classList.toggle('open', force) ?? false;
+    this.speedBtn?.setAttribute('aria-expanded', String(open));
+  }
+
+  private readonly handleOutsideSpeedMenu = (e: PointerEvent): void => {
+    if (!(e.target as Element).closest?.('.dn-speed-control')) this.toggleSpeedMenu(false);
+  };
+
+  private selectSpeed(level: SpeedLevel): void {
+    this.speedLevel = level;
+    this.callbacks.onSpeedSelect(level);
+    this.renderSpeedMenu();
+    this.toggleSpeedMenu(false);
+  }
+
+  private renderSpeedMenu(): void {
+    if (!this.speedMenu || !this.speedBtn || !this.travelMode) return;
+    const mode = this.travelMode;
+    const kmh = (level: SpeedLevel) => Math.round(speedFor(mode, level) * 3.6);
+    this.speedMenu.replaceChildren(
+      // A plane cannot stop in mid-air
+      ...SPEED_LEVELS.filter((l) => mode !== 'plane' || l.id !== 'stop').map(({ id, label }) => {
+        const b = document.createElement('button');
+        b.className = 'dn-speed-item';
+        b.classList.toggle('active', id === this.speedLevel);
+        b.innerHTML = `<span>${label}</span><span>${kmh(id)} km/h</span>`;
+        b.addEventListener('click', () => this.selectSpeed(id));
+        return b;
+      })
+    );
+    this.speedBtn.textContent = this.speedLevel === 'stop' ? '⏸ Stopped' : `⚡ ${kmh(this.speedLevel)} km/h`;
+  }
+
   public syncMode(mode: TravelMode): void {
+    // Each vehicle starts at its own normal top speed
+    if (mode !== this.travelMode) {
+      this.travelMode = mode;
+      this.selectSpeed('full');
+    }
     for (const [m, btn] of this.modeButtons.entries()) {
       btn.classList.toggle('active', m === mode);
     }
@@ -318,7 +380,7 @@ export class HudController {
 
   public syncCameraMode(mode: CameraMode): void {
     const label = mode === 'chase' ? 'Chase' : mode === 'cinematic' ? 'Cinematic' : 'Orbit';
-    this.camBtn.textContent = `🎥 ${label} (V)`;
+    this.camBtn.textContent = isMobile ? `🎥 ${label}` : `🎥 ${label} (V)`;
   }
 
   public syncTimeDisplay(hours: number): void {
@@ -487,7 +549,14 @@ export class HudController {
           <span>❓ Controls & Shortcuts</span>
           <button class="dn-close-btn">✕</button>
         </div>
-        <div class="dn-controls-grid">
+        <div class="dn-controls-grid">${isMobile ? `
+          <span class="dn-kbd">Always moving</span><span>You run, drive, sail or fly forward automatically</span>
+          <span class="dn-kbd">Drag left / right</span><span>Steer; lift your finger to go straight</span>
+          <span class="dn-kbd">Drag up / down</span><span>Climb / descend (Plane)</span>
+          <span class="dn-kbd">⚡ button</span><span>Choose your speed, or stop</span>
+          <span class="dn-kbd">Two-finger drag</span><span>Look around</span>
+          <span class="dn-kbd">Pinch</span><span>Zoom camera</span>
+          <span class="dn-kbd">Tap minimap</span><span>Toggle City / Wide map view</span>` : `
           <span class="dn-kbd">W A S D / Arrows</span><span>Move / Drive / Sail / Steer</span>
           <span class="dn-kbd">1 – 5</span><span>Switch Walk / Xe Máy / Car / Boat / Plane</span>
           <span class="dn-kbd">Shift</span><span>Sprint / Turbo Boost</span>
@@ -496,7 +565,7 @@ export class HudController {
           <span class="dn-kbd">Drag Mouse</span><span>Orbit camera around player</span>
           <span class="dn-kbd">Scroll Wheel</span><span>Zoom camera in / out</span>
           <span class="dn-kbd">V</span><span>Cycle Chase / Cinematic / Orbit camera</span>
-          <span class="dn-kbd">Click Minimap</span><span>Toggle City / Wide map view</span>
+          <span class="dn-kbd">Click Minimap</span><span>Toggle City / Wide map view</span>`}
         </div>
       </div>
     `;
@@ -527,6 +596,7 @@ export class HudController {
 
   public dispose(): void {
     window.removeEventListener('keydown', this.handleGlobalKey);
+    document.removeEventListener('pointerdown', this.handleOutsideSpeedMenu);
     this.minimap.dispose();
     this.root.remove();
     this.loadingEl.remove();

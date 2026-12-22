@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { isMobile } from '../core/device';
 import type { TravelMode, WorldQuery } from '../core/types';
 
 export type CameraMode = 'chase' | 'cinematic' | 'orbit';
@@ -147,7 +148,7 @@ export class CameraRig {
     // Auto-align camera behind moving vehicle in chase/cinematic mode
     if (this.mode !== 'orbit' && !this.isDragging && this.timeSinceDrag > 1.4 && (travelMode !== 'walk' || absSpeed > 1.5)) {
       const diff = normalizeAngle(heading - this.yaw);
-      const alignRate = travelMode === 'walk' ? 0.9 : 2.8;
+      const alignRate = travelMode === 'walk' && !isMobile ? 0.9 : 2.8;
       this.yaw += diff * Math.min(1, dt * alignRate);
     }
 
@@ -213,6 +214,7 @@ export class CameraRig {
   private readonly handlePointerDown = (e: PointerEvent): void => {
     if (e.target !== this.domElement) return;
     if (e.button !== 0 && e.button !== 2) return;
+    if (isMobile && e.pointerType !== 'mouse') return; // TouchControls owns touch gestures
     this.manualActive = false;
     this.isDragging = true;
     this.lastMouseX = e.clientX;
@@ -220,15 +222,23 @@ export class CameraRig {
     this.timeSinceDrag = 0;
   };
 
+  public orbitBy(dx: number, dy: number): void {
+    this.timeSinceDrag = 0;
+    this.yaw += dx * 0.0055;
+    this.pitch = THREE.MathUtils.clamp(this.pitch + dy * 0.0045, -0.08, 1.18);
+  }
+
+  public zoomBy(factor: number): void {
+    this.zoomScale = THREE.MathUtils.clamp(this.zoomScale * factor, 0.55, 3.2);
+  }
+
   private readonly handlePointerMove = (e: PointerEvent): void => {
     if (!this.isDragging) return;
     const dx = e.clientX - this.lastMouseX;
     const dy = e.clientY - this.lastMouseY;
     this.lastMouseX = e.clientX;
     this.lastMouseY = e.clientY;
-    this.timeSinceDrag = 0;
-    this.yaw += dx * 0.0055;
-    this.pitch = THREE.MathUtils.clamp(this.pitch + dy * 0.0045, -0.08, 1.18);
+    this.orbitBy(dx, dy);
   };
 
   private readonly handlePointerUp = (): void => {
@@ -237,7 +247,7 @@ export class CameraRig {
 
   private readonly handleWheel = (e: WheelEvent): void => {
     e.preventDefault();
-    this.zoomScale = THREE.MathUtils.clamp(this.zoomScale * (e.deltaY > 0 ? 1.1 : 0.91), 0.55, 3.2);
+    this.zoomBy(e.deltaY > 0 ? 1.1 : 0.91);
   };
 
   private readonly handleKeyDown = (e: KeyboardEvent): void => {

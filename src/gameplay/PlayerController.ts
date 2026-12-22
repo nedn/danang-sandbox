@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { LANDMARKS, latLonToWorld } from '../core/geo';
+import { MODE_SPEEDS, speedFor, type SpeedLevel } from '../core/speeds';
 import type { LandmarkPreset, TravelMode, WorldQuery } from '../core/types';
 import { Vehicles } from './Vehicles';
 import type { AudioEngine } from './AudioEngine';
@@ -56,6 +57,12 @@ export class PlayerController {
 
   private readonly keys = new Set<string>();
 
+  // Touch devices: always moving, steered by gesture, at a speed picked from the menu
+  private autoRun = false;
+  private speedLevel: SpeedLevel = 'full';
+  private touchSteer = 0;
+  private touchClimb = 0;
+
   public onModeChange?: (mode: TravelMode, message?: string) => void;
   public onTeleport?: (landmark: LandmarkPreset) => void;
 
@@ -89,6 +96,20 @@ export class PlayerController {
 
   public getMode(): TravelMode {
     return this.mode;
+  }
+
+  public setAutoRun(on: boolean): void {
+    this.autoRun = on;
+  }
+
+  public setSpeedLevel(level: SpeedLevel): void {
+    this.speedLevel = level;
+  }
+
+  /** steer: -1 left .. 1 right, climb: -1 down .. 1 up */
+  public setTouchInput(steer: number, climb: number): void {
+    this.touchSteer = steer;
+    this.touchClimb = climb;
   }
 
   public getState(): PlayerState {
@@ -268,8 +289,11 @@ export class PlayerController {
 
     const forward = (this.keys.has('KeyW') || this.keys.has('ArrowUp') ? 1 : 0) -
                     (this.keys.has('KeyS') || this.keys.has('ArrowDown') ? 1 : 0);
-    const turn = (this.keys.has('KeyD') || this.keys.has('ArrowRight') ? 1 : 0) -
-                 (this.keys.has('KeyA') || this.keys.has('ArrowLeft') ? 1 : 0);
+    const keyTurn = (this.keys.has('KeyD') || this.keys.has('ArrowRight') ? 1 : 0) -
+                    (this.keys.has('KeyA') || this.keys.has('ArrowLeft') ? 1 : 0);
+    const turn = keyTurn || this.touchSteer;
+    // A keyboard attached to a tablet can still take over
+    const cruise = this.autoRun && forward === 0 ? speedFor(this.mode, this.speedLevel) : null;
     const shift = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight');
     const space = this.keys.has('Space');
     const climbKey = space || this.keys.has('KeyE');
@@ -279,19 +303,19 @@ export class PlayerController {
 
     switch (this.mode) {
       case 'walk':
-        this.updateWalk(dt, forward, turn, shift, space);
+        this.updateWalk(dt, forward, turn, shift, space, cruise);
         break;
       case 'motorbike':
-        this.updateMotorbike(dt, forward, turn, shift, space);
+        this.updateMotorbike(dt, forward, turn, shift, space, cruise);
         break;
       case 'car':
-        this.updateCar(dt, forward, turn, shift, space);
+        this.updateCar(dt, forward, turn, shift, space, cruise);
         break;
       case 'boat':
-        this.updateBoat(dt, elapsed, forward, turn, shift);
+        this.updateBoat(dt, elapsed, forward, turn, shift, cruise);
         break;
       case 'plane':
-        this.updatePlane(dt, forward, turn, climbKey, descendKey, shift);
+        this.updatePlane(dt, forward, turn, climbKey ? 1 : descendKey ? -1 : this.touchClimb, shift, cruise);
         break;
     }
 
@@ -325,14 +349,25 @@ export class PlayerController {
     this.audio.update(elapsed, this.mode, this.speed, this.pos.x, this.pos.z);
   }
 
-  private updateWalk(dt: number, forward: number, turn: number, shift: boolean, space: boolean): void {
+  /** Eases toward the chosen auto-run speed; also recovers from being knocked backwards by a shoreline */
+  private approachCruise(cruise: number, accel: number, dt: number): void {
+    const d = cruise - this.speed;
+    this.speed += Math.sign(d) * Math.min(Math.abs(d), (d > 0 ? accel : 16) * dt);
+  }
+
+  private updateWalk(dt: number, forward: number, turn: number, shift: boolean, space: boolean, cruise: number | null): void {
     const camYaw = this.cameraRig.getCameraYaw();
     const moveX = Math.sin(camYaw) * forward + Math.cos(camYaw) * turn;
     const moveZ = -Math.cos(camYaw) * forward + Math.sin(camYaw) * turn;
     const moveLen = Math.hypot(moveX, moveZ);
 
-    const maxSpeed = shift ? 11.5 : 5.6;
-    if (moveLen > 0.01) {
+    const maxSpeed = shift ? MODE_SPEEDS.walk.boost : MODE_SPEEDS.walk.top;
+    if (cruise !== null) {
+      this.heading += turn * 2.4 * dt;
+      this.approachCruise(cruise, 14, dt);
+      this.pos.x += Math.sin(this.heading) * this.speed * dt;
+      this.pos.z -= Math.cos(this.heading) * this.speed * dt;
+    } else if (moveLen > 0.01) {
       const nx = moveX / moveLen;
       const nz = moveZ / moveLen;
       const targetHeading = Math.atan2(nx, -nz);
@@ -370,11 +405,13 @@ export class PlayerController {
     this.pitchAngle = 0;
   }
 
-  private updateMotorbike(dt: number, forward: number, turn: number, shift: boolean, space: boolean): void {
-    const topSpeed = shift ? 26.5 : 21.0; // ~75–95 km/h
+  private updateMotorbike(dt: number, forward: number, turn: number, shift: boolean, space: boolean, cruise: number | null): void {
+    const topSpeed = shift ? MODE_SPEEDS.motorbike.boost : MODE_SPEEDS.motorbike.top; // ~75–95 km/h
     const accel = forward > 0 ? 15.5 : forward < 0 ? 18.0 : 0;
 
-    if (forward > 0) {
+    if (cruise !== null) {
+      this.approachCruise(cruise, 15.5, dt);
+    } else if (forward > 0) {
       this.speed = Math.min(topSpeed, this.speed + accel * dt);
     } else if (forward < 0) {
       if (this.speed > 0.5) {
@@ -397,7 +434,7 @@ export class PlayerController {
       }
     }
 
-    const speedFactor = THREE.MathUtils.clamp(Math.abs(this.speed) / 4.5, 0.25, 1.0);
+    const speedFactor = THREE.MathUtils.clamp(Math.abs(this.speed) / 4.5, cruise ? 0.65 : 0.25, 1.0);
     const reverseSign = this.speed < -0.2 ? -1 : 1;
     const turnRate = 2.15 * speedFactor;
     if (Math.abs(this.speed) > 0.1 || Math.abs(turn) > 0) {
@@ -440,9 +477,11 @@ export class PlayerController {
     this.leanAngle = -this.steerSmoothed * Math.min(1, Math.abs(this.speed) / 8) * 0.42;
   }
 
-  private updateCar(dt: number, forward: number, turn: number, shift: boolean, space: boolean): void {
-    const topSpeed = shift ? 41.0 : 33.5; // ~120–147 km/h
-    if (forward > 0) {
+  private updateCar(dt: number, forward: number, turn: number, shift: boolean, space: boolean, cruise: number | null): void {
+    const topSpeed = shift ? MODE_SPEEDS.car.boost : MODE_SPEEDS.car.top; // ~120–147 km/h
+    if (cruise !== null) {
+      this.approachCruise(cruise, 16.5, dt);
+    } else if (forward > 0) {
       this.speed = Math.min(topSpeed, this.speed + 16.5 * dt);
     } else if (forward < 0) {
       if (this.speed > 0.5) {
@@ -461,8 +500,8 @@ export class PlayerController {
       driftFactor = 1.45;
     }
 
-    const speedNorm = THREE.MathUtils.clamp(Math.abs(this.speed) / 6.5, 0, 1);
-    const reverseSign = this.speed < -0.2 ? -1 : 1;
+    const speedNorm = THREE.MathUtils.clamp(Math.abs(this.speed) / 6.5, cruise ? 0.65 : 0, 1); // auto-run must be able to turn away from the shore
+    const reverseSign = this.speed < -0.2 && cruise === null ? -1 : 1;
     this.heading += turn * 1.55 * driftFactor * speedNorm * reverseSign * dt;
 
     const fx = Math.sin(this.heading);
@@ -489,9 +528,11 @@ export class PlayerController {
     this.leanAngle = this.steerSmoothed * Math.min(1, Math.abs(this.speed) / 14) * 0.07; // subtle outer body roll
   }
 
-  private updateBoat(dt: number, elapsed: number, forward: number, turn: number, shift: boolean): void {
-    const topSpeed = shift ? 24.0 : 18.0; // zippy speedboat ~65–86 km/h
-    if (forward > 0) {
+  private updateBoat(dt: number, elapsed: number, forward: number, turn: number, shift: boolean, cruise: number | null): void {
+    const topSpeed = shift ? MODE_SPEEDS.boat.boost : MODE_SPEEDS.boat.top; // zippy speedboat ~65–86 km/h
+    if (cruise !== null) {
+      this.approachCruise(cruise, 11, dt);
+    } else if (forward > 0) {
       this.speed = Math.min(topSpeed, this.speed + 11.0 * dt);
     } else if (forward < 0) {
       this.speed = Math.max(-7.5, this.speed - 11.0 * dt);
@@ -541,18 +582,20 @@ export class PlayerController {
     dt: number,
     forward: number,
     turn: number,
-    climbKey: boolean,
-    descendKey: boolean,
-    shift: boolean
+    climbCmd: number,
+    shift: boolean,
+    cruise: number | null
   ): void {
     // Arcade-friendly seaplane flight: fun, responsive, impossible to stall-crash
     if (forward > 0) this.throttle = Math.min(1, this.throttle + 0.55 * dt);
     else if (forward < 0) this.throttle = Math.max(this.grounded ? 0 : 0.35, this.throttle - 0.55 * dt);
     else if (shift) this.throttle = Math.min(1, this.throttle + 0.65 * dt);
 
-    const minAirSpeed = 28;
-    const maxAirSpeed = shift ? 92 : 70; // ~250–330 km/h
-    const targetSpeed = this.grounded
+    const minAirSpeed = MODE_SPEEDS.plane.min;
+    const maxAirSpeed = shift ? MODE_SPEEDS.plane.boost : MODE_SPEEDS.plane.top; // ~250–330 km/h
+    const targetSpeed = cruise !== null
+      ? cruise
+      : this.grounded
       ? this.throttle * maxAirSpeed
       : THREE.MathUtils.lerp(minAirSpeed, maxAirSpeed, this.throttle);
 
@@ -561,14 +604,10 @@ export class PlayerController {
     const turnRate = this.grounded ? 1.1 : 1.05;
     this.heading += turn * turnRate * dt;
 
-    let climbCmd = 0;
-    if (climbKey) climbCmd = 1;
-    else if (descendKey) climbCmd = -1;
-
     // Takeoff roll on airport runway
     const terrainY = Math.max(0, this.world.getSurfaceHeight(this.pos.x, this.pos.z));
     if (this.grounded) {
-      if ((this.speed > 26 && climbKey) || this.speed > 42) {
+      if ((this.speed > 26 && climbCmd > 0.2) || this.speed > 42) {
         this.grounded = false;
         this.verticalSpeed = 12;
       } else {

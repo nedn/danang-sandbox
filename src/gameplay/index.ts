@@ -1,9 +1,11 @@
 import type * as THREE from 'three';
+import { isMobile } from '../core/device';
 import type { LandmarkPreset, TravelMode, WorldDataBundle, WorldQuery } from '../core/types';
 import { AudioEngine } from './AudioEngine';
 import { CameraRig, type CameraMode } from './CameraRig';
 import { Minigames, MINIGAME_DEFS, type MinigameId, type MinigameHudState } from './Minigames';
 import { PlayerController, type PlayerState } from './PlayerController';
+import { TouchControls } from './TouchControls';
 import { Vehicles } from './Vehicles';
 import { HudController } from '../ui/Hud';
 
@@ -21,6 +23,7 @@ export class GameplayController {
   public readonly minigames: Minigames;
   public readonly hud: HudController;
 
+  private readonly touch: TouchControls | null = null;
   private readonly world: WorldQuery;
 
   constructor(
@@ -47,6 +50,7 @@ export class GameplayController {
         this.world.triggerDragonShow?.();
       },
       onCycleCamera: () => this.cameraRig.cycleCameraMode(),
+      onSpeedSelect: (level) => this.player.setSpeedLevel(level),
     });
 
     this.player.onModeChange = (mode, message) => {
@@ -61,6 +65,11 @@ export class GameplayController {
     this.minigames.onEvent = (title, message, kind) => {
       this.hud.showToast(`${title} — ${message}`, kind);
     };
+
+    if (isMobile) {
+      this.player.setAutoRun(true);
+      this.touch = new TouchControls(domElement, this.player, this.cameraRig, () => this.audio.unlock());
+    }
 
     this.hud.syncMode(this.player.getMode());
     this.hud.syncCameraMode(this.cameraRig.getCameraMode());
@@ -77,6 +86,7 @@ export class GameplayController {
 
   public hideLoadingScreen(): void {
     this.hud.hideLoadingScreen();
+    if (isMobile) this.hud.showToast('👆 Drag left or right to steer', 'info');
   }
 
   public teleportTo(landmark: LandmarkPreset, modeOverride?: TravelMode): void {
@@ -109,6 +119,7 @@ export class GameplayController {
   }
 
   public dispose(): void {
+    this.touch?.dispose();
     this.minigames.dispose();
     this.player.dispose();
     this.cameraRig.dispose();

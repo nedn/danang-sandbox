@@ -14,6 +14,10 @@ A browser-based 3D open-world sandbox of **Da Nang, Vietnam**, built from real *
 - **3 Minigames**: *Bánh Mì Express* (scooter delivery), *Han River Regatta* (boat slalom), and *Son Tra Sky Rings* (aerial flight challenge).
 - **Dynamic Day/Night Cycle**, live OSM minimap, fast-travel menu, ambient road traffic & Han River cruise boats, and Web Audio soundscape.
 
+## Controls
+- **Desktop**: `WASD`/arrows to move, `Shift` boost, `Space` jump/brake/climb, `C` descend, drag to look, `V` camera.
+- **Phones and tablets** (detected automatically): you always move forward. Drag left/right to steer, drag up/down to climb or descend in the plane, two fingers to look around, pinch to zoom. The ⚡ menu sets the speed and resets to each vehicle's normal top speed when you switch. Force with `?mobile=1` or `?mobile=0`.
+
 ## Graphics
 - **Physical sky**: Rayleigh/Mie/ozone scattering, raymarched volumetric clouds, image-based lighting re-baked from the live sky, height fog with sun scattering, stars and moon.
 - **HDR pipeline**: 3-cascade sun shadows, MSAA, ambient occlusion, bloom, god rays, ACES filmic grade.
