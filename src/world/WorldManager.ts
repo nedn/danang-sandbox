@@ -47,7 +47,7 @@ export class WorldManager implements WorldQuery {
     this.terrain = new TerrainSystem(scene, data.terrainMeta, data.terrainHeights, data.water, data.landuse);
     this.water = new WaterSystem(scene, this.terrain, data.water, this.sky);
     this.roads = new RoadSystem(scene, data.roads, this.terrain);
-    this.buildings = new BuildingSystem(scene, data.buildings, this.terrain, data.landuse, data.roads, this.collision);
+    this.buildings = new BuildingSystem(scene, data.buildings, this.terrain, data.landuse, data.roads, this.collision, data.water);
     this.foliage = new FoliageSystem(scene, this.terrain, this.water, this.roads, data.landuse, this.buildings, data.roads);
 
     // Sync initial emissive intensities to default opening time

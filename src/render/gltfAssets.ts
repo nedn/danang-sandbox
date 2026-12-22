@@ -569,6 +569,23 @@ export function extractInstancedMeshes(
       g.dispose();
       return;
     }
+    // Dequantize KHR_mesh_quantization Int16/Int8/Uint16 attributes to Float32 before baking transforms
+    const ensureFloat32 = (name: string) => {
+      const attr = g.attributes[name] as THREE.BufferAttribute | THREE.InterleavedBufferAttribute | undefined;
+      if (!attr) return;
+      if ((attr as THREE.InterleavedBufferAttribute).isInterleavedBufferAttribute || !(attr.array instanceof Float32Array)) {
+        const itemSize = attr.itemSize;
+        const arr = new Float32Array(attr.count * itemSize);
+        for (let i = 0; i < attr.count; i++) {
+          for (let k = 0; k < itemSize; k++) arr[i * itemSize + k] = attr.getComponent(i, k);
+        }
+        g.setAttribute(name, new THREE.BufferAttribute(arr, itemSize));
+      }
+    };
+    ensureFloat32('position');
+    if (g.attributes.normal) ensureFloat32('normal');
+    if (g.attributes.uv) ensureFloat32('uv');
+    if (g.attributes.color) ensureFloat32('color');
     if (!g.attributes.normal) g.computeVertexNormals();
     const count = g.attributes.position.count;
     if (!g.attributes.uv) g.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(count * 2), 2));
