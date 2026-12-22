@@ -61,7 +61,11 @@ export class WorldManager implements WorldQuery {
   }
 
   getSurfaceHeight(x: number, z: number, fromY = Infinity): number {
-    let h = this.terrain.getTerrainHeight(x, z);
+    const terrainY = this.terrain.getTerrainHeight(x, z);
+    let h = terrainY;
+
+    const roadH = this.roads.getRoadHeight(x, z, terrainY, fromY);
+    if (roadH > h) h = roadH;
 
     for (let i = 0; i < this.bridgeDecks.length; i++) {
       const span = this.bridgeDecks[i];

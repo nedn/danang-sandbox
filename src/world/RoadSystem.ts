@@ -11,7 +11,13 @@ interface RoadSeg {
   z1: number;
   x2: number;
   z2: number;
+  y1: number;
+  y2: number;
   halfWidth: number;
+  walkWidth: number;
+  yOff: number;
+  isBridge: boolean;
+  isHeroBridge: boolean;
   name: string;
 }
 
@@ -238,10 +244,7 @@ export class RoadSystem {
     const ordered = [...roadsData.roads].sort((a, b) => ROAD_Y_OFFSET[a.cls] - ROAD_Y_OFFSET[b.cls]);
     for (const road of ordered) {
       if (!road.points || road.points.length < 2) continue;
-      this.indexRoad(road);
-      this.roadCount++;
-      if (isHeroBridgeRoad(road)) continue;
-
+      const isHero = isHeroBridgeRoad(road);
       const cls = road.cls;
       const width = Math.max(2.4, road.width || ROAD_DEFAULT_WIDTH[cls] || 6.5);
       const halfW = width * 0.5;
@@ -249,8 +252,21 @@ export class RoadSystem {
       const isBridge = Boolean(road.bridge);
       const peak = isBridge ? Math.max(2.5, road.bridgeHeight || 5) : 0;
       const hill = terrain.getTerrainHeight(road.points[0][0], road.points[0][1]) > 18;
+      const urban = !isBridge && !hill && (cls === 'residential' || cls === 'tertiary' || cls === 'secondary' || cls === 'primary' || cls === 'trunk');
+      const walk = cls === 'residential' ? 1.7 : cls === 'tertiary' ? 2.4 : 3.4;
+      const walkWidth = urban ? walk : 0;
+
+      this.roadCount++;
+      if (isHero) {
+        this.indexRoad(road, terrain, yOff, 0, isBridge, true, peak);
+        continue;
+      }
+
       const pts = samplePolyline(road.points, isBridge ? 12 : hill ? 7 : cls === 'runway' ? 35 : 12);
-      if (pts.length < 2) continue;
+      if (pts.length < 2) {
+        this.indexRoad(road, terrain, yOff, walkWidth, isBridge, false, peak);
+        continue;
+      }
 
       const junctions: number[] = [];
       let acc = 0;
@@ -264,9 +280,7 @@ export class RoadSystem {
         if (isBridge) return Math.max(th + yOff, Math.sin(pt.t * Math.PI) * peak + 0.5);
         return Math.max(0.2, th) + yOff + (th > 18 ? 0.42 : 0);
       });
-
-      const urban = !isBridge && !hill && (cls === 'residential' || cls === 'tertiary' || cls === 'secondary' || cls === 'primary' || cls === 'trunk');
-      const walk = cls === 'residential' ? 1.7 : cls === 'tertiary' ? 2.4 : 3.4;
+      this.indexSampledRoad(road, pts, ys, halfW, yOff, walkWidth, isBridge, false);
       const b = bucketFor(pts[0].x, pts[0].z);
       const ribbon = (half: number, dy: number, id: number, second: ((s: number) => number) | number) => {
         const v0 = b.pos.length / 3;
@@ -466,30 +480,117 @@ export class RoadSystem {
     this.group.add(l);
   }
 
-  private indexRoad(road: RoadFeature): void {
-    const name = road.name?.trim() || '';
-    const halfWidth = (road.width || ROAD_DEFAULT_WIDTH[road.cls] || 6.5) * 0.5;
-    for (let i = 1; i < road.points.length; i++) {
-      const [x1, z1] = road.points[i - 1];
-      const [x2, z2] = road.points[i];
-      const seg: RoadSeg = { x1, z1, x2, z2, halfWidth, name };
-
-      const gx0 = Math.floor(Math.min(x1, x2) / this.gridSize);
-      const gx1 = Math.floor(Math.max(x1, x2) / this.gridSize);
-      const gz0 = Math.floor(Math.min(z1, z2) / this.gridSize);
-      const gz1 = Math.floor(Math.max(z1, z2) / this.gridSize);
-      for (let gx = gx0; gx <= gx1; gx++) {
-        for (let gz = gz0; gz <= gz1; gz++) {
-          const key = `${gx},${gz}`;
-          let list = this.spatialGrid.get(key);
-          if (!list) {
-            list = [];
-            this.spatialGrid.set(key, list);
-          }
-          list.push(seg);
+  private pushSeg(seg: RoadSeg): void {
+    const gx0 = Math.floor(Math.min(seg.x1, seg.x2) / this.gridSize);
+    const gx1 = Math.floor(Math.max(seg.x1, seg.x2) / this.gridSize);
+    const gz0 = Math.floor(Math.min(seg.z1, seg.z2) / this.gridSize);
+    const gz1 = Math.floor(Math.max(seg.z1, seg.z2) / this.gridSize);
+    for (let gx = gx0; gx <= gx1; gx++) {
+      for (let gz = gz0; gz <= gz1; gz++) {
+        const key = `${gx},${gz}`;
+        let list = this.spatialGrid.get(key);
+        if (!list) {
+          list = [];
+          this.spatialGrid.set(key, list);
         }
+        list.push(seg);
       }
     }
+  }
+
+  private indexRoad(
+    road: RoadFeature,
+    terrain: TerrainSystem,
+    yOff: number,
+    walkWidth: number,
+    isBridge: boolean,
+    isHeroBridge: boolean,
+    peak: number
+  ): void {
+    const name = road.name?.trim() || '';
+    const halfWidth = Math.max(1.2, (road.width || ROAD_DEFAULT_WIDTH[road.cls] || 6.5) * 0.5);
+    const n = road.points.length;
+    for (let i = 1; i < n; i++) {
+      const [x1, z1] = road.points[i - 1];
+      const [x2, z2] = road.points[i];
+      const th1 = terrain.getTerrainHeight(x1, z1);
+      const th2 = terrain.getTerrainHeight(x2, z2);
+      const y1 = isBridge
+        ? Math.max(th1 + yOff, Math.sin(((i - 1) / (n - 1)) * Math.PI) * peak + 0.5)
+        : Math.max(0.2, th1) + yOff + (th1 > 18 ? 0.42 : 0);
+      const y2 = isBridge
+        ? Math.max(th2 + yOff, Math.sin((i / (n - 1)) * Math.PI) * peak + 0.5)
+        : Math.max(0.2, th2) + yOff + (th2 > 18 ? 0.42 : 0);
+      this.pushSeg({ x1, z1, x2, z2, y1, y2, halfWidth, walkWidth, yOff, isBridge, isHeroBridge, name });
+    }
+  }
+
+  private indexSampledRoad(
+    road: RoadFeature,
+    pts: { x: number; z: number }[],
+    ys: number[],
+    halfWidth: number,
+    yOff: number,
+    walkWidth: number,
+    isBridge: boolean,
+    isHeroBridge: boolean
+  ): void {
+    const name = road.name?.trim() || '';
+    for (let i = 1; i < pts.length; i++) {
+      this.pushSeg({
+        x1: pts[i - 1].x,
+        z1: pts[i - 1].z,
+        x2: pts[i].x,
+        z2: pts[i].z,
+        y1: ys[i - 1],
+        y2: ys[i],
+        halfWidth,
+        walkWidth,
+        yOff,
+        isBridge,
+        isHeroBridge,
+        name,
+      });
+    }
+  }
+
+  /**
+   * Returns the rendered top-of-asphalt or top-of-sidewalk height at (x, z), or -Infinity if not
+   * on a non-hero road. O(1) cell lookup against the existing 150m spatial grid.
+   */
+  getRoadHeight(x: number, z: number, baseTerrainY: number, fromY = Infinity): number {
+    const gx = Math.floor(x / this.gridSize);
+    const gz = Math.floor(z / this.gridSize);
+    const list = this.spatialGrid.get(`${gx},${gz}`);
+    if (!list) return -Infinity;
+
+    let best = -Infinity;
+    const terrainClamp = Math.max(0.2, baseTerrainY);
+    const hillBoost = baseTerrainY > 18 ? 0.42 : 0;
+
+    for (let i = 0; i < list.length; i++) {
+      const seg = list[i];
+      if (seg.isHeroBridge) continue;
+      const dx = seg.x2 - seg.x1;
+      const dz = seg.z2 - seg.z1;
+      const l2 = dx * dx + dz * dz;
+      const t = l2 > 0.001 ? Math.max(0, Math.min(1, ((x - seg.x1) * dx + (z - seg.z1) * dz) / l2)) : 0;
+      const px = seg.x1 + t * dx;
+      const pz = seg.z1 + t * dz;
+      const d = Math.hypot(x - px, z - pz);
+      if (d > seg.halfWidth + seg.walkWidth) continue;
+
+      const centerY = seg.y1 + (seg.y2 - seg.y1) * t;
+      const roadTop = seg.isBridge
+        ? centerY
+        : Math.max(centerY, terrainClamp + seg.yOff + hillBoost);
+
+      if (seg.isBridge && fromY < roadTop - 2.5) continue;
+
+      const surfY = d <= seg.halfWidth ? roadTop : roadTop - 0.13;
+      if (surfY > best) best = surfY;
+    }
+    return best;
   }
 
   /** Returns true if point (x, z) lies inside or within `margin` of a drivable road */
