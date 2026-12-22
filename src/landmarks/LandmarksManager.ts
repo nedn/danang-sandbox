@@ -44,8 +44,15 @@ export class LandmarksManager {
       this.ambientLife.group,
     );
 
+    // Merge only static synchronous geometry (DragonBridge keeps its GLB & dynamic fallback untouched)
     const fixed = [this.dragonBridge, this.hanRiverBridges, this.cityLandmarks, this.airportAndBeach];
-    mergeStaticMeshes(this.group, fixed.map((f) => f.group), (i) => fixed.forEach((f) => f.update(0.02, i * 1.37, (i % 5) / 4)));
+    const mergeSources = [
+      this.dragonBridge.staticMergeRoot,
+      this.hanRiverBridges.group,
+      this.cityLandmarks.group,
+      this.airportAndBeach.group,
+    ];
+    mergeStaticMeshes(this.group, mergeSources, (i) => fixed.forEach((f) => f.update(0.02, i * 1.37, (i % 5) / 4)));
 
     scene.add(this.group);
 
