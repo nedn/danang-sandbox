@@ -1,7 +1,10 @@
 import * as THREE from 'three';
 import type { TravelMode } from '../core/types';
 import * as M from '../render/models';
-import { instantiateModel, MODEL_MANIFEST } from '../render/gltfAssets';
+import { instantiateModel, loadGLTF, MODEL_MANIFEST } from '../render/gltfAssets';
+import { createFleetMaterial, loadFleetParts, mergeSurf, surf, type FleetUniforms } from '../render/fleet';
+import { buildFishingBoat } from '../render/daNangFleet';
+import { applyClip, dressRig, loadClips, loadRig, reach, seatRig, type Rig } from '../render/people';
 
 export interface VehicleUpdateParams {
   dt: number;
@@ -27,125 +30,9 @@ interface Particle {
   endScale: number;
 }
 
-interface SteerPart {
-  node: THREE.Object3D;
-  baseQuat: THREE.Quaternion;
-}
-
 /**
- * Applies a realistic dressed-human bind-pose shader palette (shirt, shorts/jeans, skin, sneakers, hair)
- * to Quaternius UAL1 `walker_animated.glb` (`M_Main` / `M_Joints`) while keeping full skeletal animation.
- */
-export function styleWalkerMaterial(
-  root: THREE.Object3D,
-  palette: {
-    shirt: number;
-    collar: number;
-    shorts: number;
-    skin: number;
-    shoes: number;
-    hair: number;
-    longPants?: boolean;
-    key?: string;
-  }
-): void {
-  const shirt = new THREE.Color(palette.shirt);
-  const collar = new THREE.Color(palette.collar);
-  const shorts = new THREE.Color(palette.shorts);
-  const skin = new THREE.Color(palette.skin);
-  const shoes = new THREE.Color(palette.shoes);
-  const hair = new THREE.Color(palette.hair);
-  const longPants = palette.longPants ? 1.0 : 0.0;
-  const cacheKey = `walker-outfit-${palette.key ?? 'default'}-${longPants}`;
-
-  root.traverse((obj) => {
-    const mesh = obj as THREE.Mesh;
-    if (!mesh.isMesh) return;
-    const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-    const next = mats.map((m) => {
-      const std = (m as THREE.MeshStandardMaterial).clone();
-      std.color.setHex(0xffffff);
-      std.roughness = 0.72;
-      std.metalness = 0.0;
-      const isJoint = std.name === 'M_Joints';
-      std.customProgramCacheKey = () => `${cacheKey}-${isJoint ? 'j' : 'm'}`;
-      std.onBeforeCompile = (sh) => {
-        Object.assign(sh.uniforms, {
-          uShirt: { value: shirt },
-          uCollar: { value: collar },
-          uShorts: { value: shorts },
-          uSkin: { value: skin },
-          uShoes: { value: shoes },
-          uHair: { value: hair },
-          uLongPants: { value: longPants },
-          uIsJoint: { value: isJoint ? 1.0 : 0.0 },
-        });
-        sh.vertexShader = sh.vertexShader
-          .replace('#include <common>', '#include <common>\nvarying vec3 vBindP;')
-          .replace('#include <begin_vertex>', '#include <begin_vertex>\nvBindP = position;');
-        sh.fragmentShader = sh.fragmentShader
-          .replace(
-            '#include <common>',
-            `#include <common>
-            varying vec3 vBindP;
-            uniform vec3 uShirt, uCollar, uShorts, uSkin, uShoes, uHair;
-            uniform float uLongPants, uIsJoint;`
-          )
-          .replace(
-            '#include <color_fragment>',
-            `#include <color_fragment>
-            // Quaternius UAL1 raw bind-pose vertices are quantized in [-1, 1] (~ -0.94 soles .. +0.94 crown), facing +Z
-            float by = vBindP.y;
-            float ax = abs(vBindP.x);
-            vec3 outC = uSkin;
-            float rOut = 0.58;
-            if (by < -0.89) {
-              // Sneaker rubber sole rim
-              outC = vec3(0.58, 0.54, 0.48); rOut = 0.84;
-            } else if (by < -0.76) {
-              // Sneakers / shoes
-              outC = uShoes; rOut = 0.62;
-            } else if (by < -0.38) {
-              // Calves (skin for shorts, trousers for riders)
-              outC = mix(uSkin, uShorts, uLongPants);
-              rOut = mix(0.58, 0.82, uLongPants);
-            } else if (by < 0.08 && ax < 0.25) {
-              // Shorts / jeans / hips
-              outC = uShorts; rOut = 0.80;
-            } else if (by < 0.655 && !(by > 0.57 && ax < 0.14)) {
-              // Torso shirt/jacket & sleeves covering full deltoids/shoulders cleanly while keeping neck skin-toned
-              if (uLongPants > 0.5) {
-                outC = ax > 0.64 ? uSkin : uShirt;
-                rOut = ax > 0.64 ? 0.58 : 0.68;
-              } else {
-                outC = ax > 0.44 ? uSkin : uShirt;
-                rOut = ax > 0.44 ? 0.58 : 0.84;
-              }
-              if (by > 0.57 && ax < 0.105 && vBindP.z > -0.04) outC = uCollar;
-            } else if (by > 0.81 || (by > 0.69 && vBindP.z < -0.025)) {
-              // Hair cap on crown and back of head (raw UAL1 faces +Z)
-              outC = uHair; rOut = 0.68;
-            } else {
-              // Neck, face, ears
-              outC = uSkin; rOut = 0.56;
-            }
-            if (uIsJoint > 0.5) {
-              outC *= 0.88;
-            }
-            diffuseColor.rgb = outC;`
-          )
-          .replace('#include <roughnessmap_fragment>', 'float roughnessFactor = roughness;');
-      };
-      return std;
-    });
-    mesh.material = Array.isArray(mesh.material) ? next : next[0];
-  });
-}
-
-/**
- * Real open-license GLB player avatar & vehicles for all 5 Da Nang travel modes,
- * customized for Da Nang (nón lá, crimson Vespa, Mai Linh emerald Honda City,
- * Han River fast ferry with VN flag, and twin-float seaplane).
+ * Player avatar & vehicles for all 5 Da Nang travel modes: motion-captured pedestrian in a nón lá, step-through
+ * scooter with a posed rider, Mai Linh Honda City taxi, blue wooden fishing boat with painted eyes, floatplane.
  * Local mesh forward convention: -Z = forward, +X = right, +Y = up.
  */
 export class Vehicles {
@@ -157,49 +44,42 @@ export class Vehicles {
   private activeMode: TravelMode = 'motorbike';
   private disposed = false;
 
-  // Walk mode (walker_animated.glb + AnimationMixer + nón lá)
+  // Walk mode
   private walkMixer: THREE.AnimationMixer | null = null;
   private walkActions: Record<string, THREE.AnimationAction> = {};
   private activeWalkClip = '';
 
-  // Motorbike mode (vespa.glb + crimson clearcoat + steering + seated rider)
+  // Motorbike mode
   private bikeSpotLight!: THREE.SpotLight;
-  private bikeSteerParts: SteerPart[] = [];
-  private bikeSteerAxis = new THREE.Vector3(0, 0.934, -0.356).normalize();
-  private bikeWheelNodes: THREE.Object3D[] = [];
-  private bikeHeadMats: THREE.MeshStandardMaterial[] = [];
-  private bikeTailMats: THREE.MeshStandardMaterial[] = [];
-  private bikeRiderMixer: THREE.AnimationMixer | null = null;
-  private bikeLoaded = false;
+  private bike: {
+    steer: THREE.Group;
+    wheels: THREE.Object3D[];
+    uniforms: FleetUniforms;
+    rig: Rig;
+    arms: { bone: THREE.Bone; base: THREE.Quaternion }[];
+    angle: number;
+  } | null = null;
 
-  // Car mode (honda-city.glb + Mai Linh emerald clearcoat + roof sign)
+  // Car mode (honda-city.glb + Mai Linh livery)
   private carSpotLight!: THREE.SpotLight;
   private carHeadMats: THREE.MeshStandardMaterial[] = [];
   private carTailMats: THREE.MeshStandardMaterial[] = [];
   private carSignGlowMat: THREE.MeshStandardMaterial | null = null;
   private carLoaded = false;
 
-  // Boat mode (fast_ferry.glb + VN stern flag + seated pilot)
+  // Boat mode
   private boatHullGroup!: THREE.Group;
   private boatFlagCloth: THREE.Mesh | null = null;
   private boatRudder: THREE.Object3D | null = null;
-  private boatProp: THREE.Object3D | null = null;
-  private boatGlowMats: THREE.MeshStandardMaterial[] = [];
-  private boatPilotMixer: THREE.AnimationMixer | null = null;
-  private boatLoaded = false;
+  private boatUniforms: FleetUniforms | null = null;
+  private boatMixer: THREE.AnimationMixer | null = null;
 
-  // Plane mode (airplane.glb + kitbashed twin floats + spinning rotor + control surfaces)
+  // Plane mode
   private planeRotor: THREE.Object3D | null = null;
   private planePropDisc: THREE.Mesh | null = null;
-  private planeAileronL: { node: THREE.Object3D; base: THREE.Quaternion } | null = null;
-  private planeAileronR: { node: THREE.Object3D; base: THREE.Quaternion } | null = null;
-  private planeElevatorL: { node: THREE.Object3D; base: THREE.Quaternion } | null = null;
-  private planeElevatorR: { node: THREE.Object3D; base: THREE.Quaternion } | null = null;
-  private planeRudder: { node: THREE.Object3D; base: THREE.Quaternion } | null = null;
   private planeRedStrobe!: THREE.MeshBasicMaterial;
   private planeGreenStrobe!: THREE.MeshBasicMaterial;
   private planeTailStrobe!: THREE.MeshBasicMaterial;
-  private planeLoaded = false;
 
   // Fallback animation refs (used only during async GLB load window)
   private fallbackWalk: {
@@ -226,10 +106,6 @@ export class Vehicles {
   private contrailSpawnTimer = 0;
 
   private readonly dummy = new THREE.Object3D();
-  private readonly tmpQuat = new THREE.Quaternion();
-  private readonly xAxis = new THREE.Vector3(1, 0, 0);
-  private readonly yAxis = new THREE.Vector3(0, 1, 0);
-  private readonly zAxis = new THREE.Vector3(0, 0, 1);
 
   constructor(scene: THREE.Scene) {
     this.root.add(this.modelContainer);
@@ -292,13 +168,22 @@ export class Vehicles {
     this.effectsGroup.add(this.wakeMesh);
 
     // Instanced plane contrails
-    const contrailGeo = new THREE.IcosahedronGeometry(0.55, 0);
+    const contrailGeo = new THREE.IcosahedronGeometry(0.6, 2);
     const contrailMat = new THREE.MeshBasicMaterial({
       color: 0xf8fbff,
       transparent: true,
-      opacity: 0.42,
+      opacity: 0.3,
       depthWrite: false,
     });
+    // vapour puffs: fade towards the silhouette instead of showing hard discs
+    contrailMat.onBeforeCompile = (sh) => {
+      sh.vertexShader = sh.vertexShader
+        .replace('#include <common>', '#include <common>\nvarying vec3 vPN; varying vec3 vPV;')
+        .replace('#include <project_vertex>', '#include <project_vertex>\nvPN = normalize(mat3(modelViewMatrix) * mat3(instanceMatrix) * position); vPV = mvPosition.xyz;');
+      sh.fragmentShader = sh.fragmentShader
+        .replace('#include <common>', '#include <common>\nvarying vec3 vPN; varying vec3 vPV;')
+        .replace('#include <color_fragment>', '#include <color_fragment>\nfloat pf = max(0.0, dot(normalize(vPN), -normalize(vPV))); diffuseColor.a *= pf * pf * pf;');
+    };
     const contrailCount = 64;
     this.contrailMesh = new THREE.InstancedMesh(contrailGeo, contrailMat, contrailCount);
     this.contrailMesh.frustumCulled = false;
@@ -353,19 +238,21 @@ export class Vehicles {
 
     if (this.activeMode === 'walk') {
       if (this.walkMixer) {
-        let nextClip = 'Idle_Loop';
+        // rates follow each clip's captured ground speed so feet do not skate
+        let nextClip = 'm_idle';
         let rate = 1.0;
         if (!grounded) {
-          nextClip = 'Jump_Loop';
-        } else if (absSpeed > 7.2) {
-          nextClip = 'Sprint_Loop';
-          rate = THREE.MathUtils.clamp(absSpeed / 9.2, 0.75, 1.35);
-        } else if (absSpeed > 3.6) {
-          nextClip = 'Jog_Fwd_Loop';
-          rate = THREE.MathUtils.clamp(absSpeed / 5.2, 0.75, 1.35);
-        } else if (absSpeed > 0.25) {
-          nextClip = 'Walk_Loop';
-          rate = THREE.MathUtils.clamp(absSpeed / 1.9, 0.65, 1.65);
+          nextClip = 'm_sprint';
+          rate = 0.12;
+        } else if (absSpeed > 5.2) {
+          nextClip = 'm_sprint';
+          rate = THREE.MathUtils.clamp(absSpeed / 4.6, 0.8, 1.7);
+        } else if (absSpeed > 2.3) {
+          nextClip = 'm_run';
+          rate = THREE.MathUtils.clamp(absSpeed / 2.6, 0.8, 1.7);
+        } else if (absSpeed > 0.2) {
+          nextClip = 'm_walk';
+          rate = THREE.MathUtils.clamp(absSpeed / 1.41, 0.5, 1.6);
         }
         if (nextClip !== this.activeWalkClip && this.walkActions[nextClip]) {
           const prev = this.walkActions[this.activeWalkClip];
@@ -410,20 +297,13 @@ export class Vehicles {
     }
 
     if (this.activeMode === 'motorbike') {
-      if (this.bikeLoaded) {
-        const steerAngle = -steerInput * 0.34;
-        this.tmpQuat.setFromAxisAngle(this.bikeSteerAxis, steerAngle);
-        for (const sp of this.bikeSteerParts) {
-          sp.node.quaternion.copy(sp.baseQuat).multiply(this.tmpQuat);
-        }
-        const wheelSpin = (speed * dt) / 0.21;
-        for (const wn of this.bikeWheelNodes) wn.rotation.x -= wheelSpin;
-
-        const headI = nightFactor * 3.8 + 0.15;
-        const tailI = (braking ? 6.5 : 0.12) + nightFactor * 2.6;
-        for (const m of this.bikeHeadMats) m.emissiveIntensity = headI;
-        for (const m of this.bikeTailMats) m.emissiveIntensity = tailI;
-        this.bikeRiderMixer?.update(dt * (0.35 + Math.min(0.65, absSpeed * 0.05)));
+      if (this.bike) {
+        const bk = this.bike;
+        for (const w of bk.wheels) w.rotation.x -= (speed * dt) / 0.212;
+        const angle = -steerInput * 0.34;
+        if (Math.abs(angle - bk.angle) > 0.004) this.steerBike(angle);
+        bk.uniforms.uHead.value = nightFactor * 5 + 0.25;
+        bk.uniforms.uTail.value = (braking ? 3 : 0.05) + nightFactor * 1.1;
       } else if (this.fallbackBike) {
         const wheelSpin = (speed * dt) / 0.28;
         for (const w of this.fallbackBike.wheels) w.rotation.x -= wheelSpin;
@@ -453,12 +333,11 @@ export class Vehicles {
 
     if (this.activeMode === 'boat') {
       if (this.boatRudder) this.boatRudder.rotation.y = steerInput * 0.52;
-      if (this.boatProp) this.boatProp.rotation.z += dt * (4 + absSpeed * 3.2);
       this.boatHullGroup.position.y = Math.sin(elapsed * 2.4) * 0.07;
       if (this.boatFlagCloth) M.animateVietnamFlag(this.boatFlagCloth, elapsed, 0, 0.08 + Math.min(0.06, absSpeed * 0.004));
-      for (const gm of this.boatGlowMats) gm.emissiveIntensity = 0.45 + nightFactor * 2.2;
+      if (this.boatUniforms) this.boatUniforms.uNeon.value = nightFactor * 3.2;
       if (this.fallbackBoatLight) this.fallbackBoatLight.emissiveIntensity = 0.8 + nightFactor * 2.4;
-      this.boatPilotMixer?.update(dt * 0.65);
+      this.boatMixer?.update(dt);
 
       if (absSpeed > 1.2) {
         this.wakeSpawnTimer += dt;
@@ -469,8 +348,8 @@ export class Vehicles {
           const fz = -Math.cos(heading);
           const rx = Math.cos(heading);
           const rz = Math.sin(heading);
-          const sternX = worldPos.x - fx * 3.1;
-          const sternZ = worldPos.z - fz * 3.1;
+          const sternX = worldPos.x - fx * 4.3;
+          const sternZ = worldPos.z - fz * 4.3;
           const side = Math.random() < 0.5 ? -1 : 1;
           this.spawnWake(
             sternX + rx * side * 0.85,
@@ -487,33 +366,11 @@ export class Vehicles {
 
     if (this.activeMode === 'plane') {
       if (this.planeRotor) {
-        // Spin propeller around local Z axis (we verify in Chrome that rotor_parent Z is forward thrust axis)
-        this.planeRotor.rotateOnAxis(this.zAxis, dt * (28 + absSpeed * 1.15));
+        this.planeRotor.rotation.z -= dt * (28 + absSpeed * 1.15);
       }
       if (this.planePropDisc) {
         (this.planePropDisc.material as THREE.MeshBasicMaterial).opacity = THREE.MathUtils.clamp(0.1 + absSpeed * 0.006, 0.08, 0.3);
       }
-      if (this.planeAileronL) {
-        this.tmpQuat.setFromAxisAngle(this.yAxis, steerInput * 0.36);
-        this.planeAileronL.node.quaternion.copy(this.planeAileronL.base).multiply(this.tmpQuat);
-      }
-      if (this.planeAileronR) {
-        this.tmpQuat.setFromAxisAngle(this.yAxis, -steerInput * 0.36);
-        this.planeAileronR.node.quaternion.copy(this.planeAileronR.base).multiply(this.tmpQuat);
-      }
-      if (this.planeElevatorL) {
-        this.tmpQuat.setFromAxisAngle(this.yAxis, -pitchAngle * 0.75);
-        this.planeElevatorL.node.quaternion.copy(this.planeElevatorL.base).multiply(this.tmpQuat);
-      }
-      if (this.planeElevatorR) {
-        this.tmpQuat.setFromAxisAngle(this.yAxis, -pitchAngle * 0.75);
-        this.planeElevatorR.node.quaternion.copy(this.planeElevatorR.base).multiply(this.tmpQuat);
-      }
-      if (this.planeRudder) {
-        this.tmpQuat.setFromAxisAngle(this.xAxis, steerInput * 0.34);
-        this.planeRudder.node.quaternion.copy(this.planeRudder.base).multiply(this.tmpQuat);
-      }
-
       const strobeOn = Math.sin(elapsed * 9.0) > 0.72;
       const tailOn = Math.sin(elapsed * 6.0 + 1.2) > 0.78;
       this.planeRedStrobe.color.setHex(strobeOn ? 0xff3b30 : 0x8a1c17);
@@ -572,151 +429,92 @@ export class Vehicles {
   // ---------------------------------------------------------------------------
 
   private async loadWalkerGLB(): Promise<void> {
-    const m = MODEL_MANIFEST.walkerAnimated;
-    const inst = await instantiateModel(m.url, {
-      rotateY: Math.PI, // raw Quaternius UAL1 faces +Z -> rotate to -Z forward
-      targetHeight: m.targetHeight,
-      groundY: 0,
-      skinned: true,
-    });
+    const [rig, clips] = await Promise.all([loadRig('m_polo'), loadClips()]);
     if (this.disposed) return;
-
-    styleWalkerMaterial(inst.group, {
-      shirt: 0xe6e0d2, // breathable Da Nang cream linen
-      collar: 0x1e6b78, // coastal teal trim
-      shorts: 0x26384d, // navy chino shorts
-      skin: 0xc8926e,
-      shoes: 0xededeb,
-      hair: 0x171412,
-      key: 'player-walk',
-    });
-
-    // Attach woven Vietnamese nón lá conical straw hat cleanly to Head bone
-    const headBone = inst.group.getObjectByName('Head');
-    if (headBone) {
-      const nonLa = M.createNonLaMesh(0.95);
-      // Local Y points up along head axis on Quaternius UAL1 Head bone
-      nonLa.position.set(0, 0.145, 0.005);
-      nonLa.rotation.x = -0.05;
-      headBone.add(nonLa);
+    dressRig(rig, 'LOD0', { hat: 'nonla' });
+    const mixer = new THREE.AnimationMixer(rig.group);
+    for (const name of ['m_idle', 'm_walk', 'm_run', 'm_sprint']) {
+      const clip = clips.get(name);
+      if (clip) this.walkActions[name] = mixer.clipAction(clip);
     }
-
-    const mixer = new THREE.AnimationMixer(inst.group);
-    const actions: Record<string, THREE.AnimationAction> = {};
-    for (const clip of inst.animations) {
-      actions[clip.name] = mixer.clipAction(clip);
-    }
-    const idle = actions['Idle_Loop'];
-    if (idle) {
-      idle.play();
-      this.activeWalkClip = 'Idle_Loop';
-    }
+    this.walkActions.m_idle?.play();
+    this.activeWalkClip = 'm_idle';
     mixer.update(0.016);
-
     this.walkMixer = mixer;
-    this.walkActions = actions;
     this.fallbackWalk = null;
-    this.replaceModeContents('walk', [], inst.group);
+    this.replaceModeContents('walk', [], rig.group);
   }
 
+  private static readonly BIKE_PIVOT = new THREE.Vector3(0, 0.96, -0.3);
+  private static readonly BIKE_AXIS = new THREE.Vector3(0, Math.cos(0.47), Math.sin(0.47));
+  private static readonly BIKE_WRIST = new THREE.Vector3(0.335, 1.075, -0.215);
+
   private async loadMotorbikeGLB(): Promise<void> {
-    const m = MODEL_MANIFEST.vespa;
-    const [bike, riderInst] = await Promise.all([
-      instantiateModel(m.url, {
-        rotateY: m.rotateY,
-        targetLength: m.targetLength,
-        groundY: 0,
-        repaintMaterials: {
-          'silver grey paint': '#b81d24', // iconic Vietnamese crimson
-          'white vinyl': '#7a4a2b', // classic cognac saddle leather
-        },
-        clearcoatMaterials: ['silver grey paint'],
-        emissiveMaterials: ['headlamp glass', 'rear light'],
-      }),
-      instantiateModel(MODEL_MANIFEST.walkerAnimated.url, {
-        rotateY: Math.PI,
-        targetHeight: 1.72,
-        groundY: 0,
-        skinned: true,
-      }),
-    ]);
+    const [parts, rig, clips] = await Promise.all([loadFleetParts('./models/vehicles/scooter.glb'), loadRig('m_polo'), loadClips()]);
     if (this.disposed) return;
-
-    const headMats: THREE.MeshStandardMaterial[] = [];
-    const tailMats: THREE.MeshStandardMaterial[] = [];
-    for (const em of bike.emissiveMats) {
-      if (em.name === 'headlamp glass') {
-        em.emissive.setHex(0xffebc2);
-        em.opacity = 0.85;
-        em.emissiveIntensity = 0.8;
-        headMats.push(em);
-      } else if (em.name === 'rear light') {
-        em.emissive.setHex(0xff1a1a);
-        em.opacity = 0.92;
-        em.emissiveIntensity = 0.7;
-        tailMats.push(em);
-      }
-    }
-
-    // Collect steering nodes & fold up centre stand (GLTFLoader strips ':' from node names!)
-    const steerParts: SteerPart[] = [];
-    const wheelNodes: THREE.Object3D[] = [];
-    bike.group.traverse((obj) => {
-      if (obj.name.endsWith('steering')) {
-        steerParts.push({ node: obj, baseQuat: obj.quaternion.clone() });
-      }
-      // Hide parked centre-stand while riding so nothing scrapes asphalt
-      if (obj.name.includes('centre-stand') || obj.name.includes('stand-shoe')) {
-        obj.visible = false;
-      }
-      if (/^(tyre-rearmesh|wheel-rearmesh)$/i.test(obj.name)) {
-        wheelNodes.push(obj);
-      }
-    });
-
-    // Style & seat the real Quaternius rigged rider on the Vespa saddle
-    styleWalkerMaterial(riderInst.group, {
-      shirt: 0x203a4f,
-      collar: 0xb81d24,
-      shorts: 0x1e2228,
-      skin: 0xc8926e,
-      shoes: 0xe6e4de,
-      hair: 0x171412,
-      longPants: true,
-      key: 'bike-rider',
-    });
-
-    const riderHead = riderInst.group.getObjectByName('Head');
-    if (riderHead) {
-      const helmet = M.createHalfHelmetMesh(0x1e293b);
-      helmet.position.set(0, 0.125, -0.008);
-      helmet.rotation.x = 0.04;
-      riderHead.add(helmet);
-    }
-
-    const riderMixer = new THREE.AnimationMixer(riderInst.group);
-    const driveClip = riderInst.animations.find((c) => c.name === 'Driving_Loop')
-      ?? riderInst.animations.find((c) => c.name === 'Sitting_Idle_Loop');
-    if (driveClip) {
-      riderMixer.clipAction(driveClip).play();
-      riderMixer.update(0.15);
-    }
-
-    // Position rider cleanly ON TOP of Vespa cognac saddle with hands gripping handlebars
-    riderInst.group.position.set(0, 0.18, 0.02);
-    riderInst.group.rotation.x = -0.08;
-
+    const { mat, uniforms } = createFleetMaterial({ paint: '#a3141b', clearcoat: true });
+    const at = (name: string, pivot: THREE.Vector3): THREE.Mesh => Vehicles.mesh(parts.get(name)!.clone().translate(-pivot.x, -pivot.y, -pivot.z), mat);
     const wrap = new THREE.Group();
-    wrap.add(bike.group, riderInst.group);
+    const pivot = Vehicles.BIKE_PIVOT, front = new THREE.Vector3(0, 0.2228, -0.7168), rear = new THREE.Vector3(0, 0.2228, 0.5612);
+    const steer = new THREE.Group();
+    steer.position.copy(pivot);
+    const wheelF = at('wheelF', front), wheelR = at('wheelR', rear);
+    wheelF.position.copy(front).sub(pivot);
+    wheelR.position.copy(rear);
+    steer.add(at('steer', pivot), wheelF);
+    wrap.add(at('body', new THREE.Vector3()), wheelR, steer, this.buildPlate());
 
-    this.bikeSteerParts = steerParts;
-    this.bikeWheelNodes = wheelNodes;
-    this.bikeHeadMats = headMats;
-    this.bikeTailMats = tailMats;
-    this.bikeRiderMixer = riderMixer;
-    this.bikeLoaded = true;
+    // Rider: seated by IK, hands follow the bars
+    dressRig(rig, 'LOD0', { hat: 'helmet', helmet: 0xffffff });
+    const sit = clips.get('m_idle');
+    if (sit) applyClip(rig, sit, 0.4);
+    const w = Vehicles.BIKE_WRIST;
+    seatRig(rig, { hip: [0.9, 0.2], lean: 0.1, hand: [w.x, w.y, w.z], foot: [0.12, 0.455, -0.1], kneeOut: 0.18, grip: true });
+    wrap.add(rig.group);
+    const arms = ['L_UpperArm', 'L_Forearm', 'L_Hand', 'R_UpperArm', 'R_Forearm', 'R_Hand'].map((n) => ({ bone: rig.bones[n], base: rig.bones[n].quaternion.clone() }));
+
+    this.bike = { steer, wheels: [wheelF, wheelR], uniforms, rig, arms, angle: 0 };
     this.fallbackBike = null;
     this.replaceModeContents('motorbike', [this.bikeSpotLight, this.bikeSpotLight.target], wrap);
+  }
+
+  /** Turns the bars and keeps both hands on the grips */
+  private steerBike(angle: number): void {
+    const b = this.bike!;
+    b.angle = angle;
+    b.steer.quaternion.setFromAxisAngle(Vehicles.BIKE_AXIS, angle);
+    for (const a of b.arms) a.bone.quaternion.copy(a.base);
+    const g = b.rig.group;
+    g.updateWorldMatrix(true, true);
+    for (const [s, sg] of [['L', -1], ['R', 1]] as const) {
+      const t = Vehicles.BIKE_WRIST.clone();
+      t.x *= sg;
+      t.sub(Vehicles.BIKE_PIVOT).applyQuaternion(b.steer.quaternion).add(Vehicles.BIKE_PIVOT);
+      reach(b.rig.bones[`${s}_UpperArm`], b.rig.bones[`${s}_Forearm`], b.rig.bones[`${s}_Hand`], g.localToWorld(t), new THREE.Vector3(sg * 0.75, -0.8, 0.35).transformDirection(g.matrixWorld));
+    }
+  }
+
+  /** Two-line Da Nang registration plate (43 = Da Nang) */
+  private buildPlate(): THREE.Mesh {
+    const c = document.createElement('canvas');
+    c.width = 128;
+    c.height = 96;
+    const x = c.getContext('2d')!;
+    x.fillStyle = '#f4f4f0';
+    x.fillRect(0, 0, 128, 96);
+    x.strokeStyle = x.fillStyle = '#15171a';
+    x.lineWidth = 4;
+    x.strokeRect(4, 4, 120, 88);
+    x.textAlign = 'center';
+    x.font = 'bold 36px sans-serif';
+    x.fillText('43-C1', 64, 42);
+    x.fillText('268.95', 64, 80);
+    const map = new THREE.CanvasTexture(c);
+    map.colorSpace = THREE.SRGBColorSpace;
+    const m = new THREE.Mesh(new THREE.PlaneGeometry(0.19, 0.14), new THREE.MeshStandardMaterial({ map, roughness: 0.45 }));
+    m.position.set(0, 0.56, 0.93);
+    m.rotation.x = -0.25;
+    return m;
   }
 
   private async loadCarGLB(): Promise<void> {
@@ -767,6 +565,8 @@ export class Vehicles {
     sign.group.position.set(0, car.size.y - 0.025, 0.04);
     car.group.add(sign.group);
 
+    this.addTaxiLivery(car.group);
+
     this.carHeadMats = headMats;
     this.carTailMats = tailMats;
     this.carSignGlowMat = sign.glowMat;
@@ -775,329 +575,143 @@ export class Vehicles {
     this.replaceModeContents('car', [this.carSpotLight, this.carSpotLight.target], car.group);
   }
 
-  private async loadBoatGLB(): Promise<void> {
-    const m = MODEL_MANIFEST.fastFerry;
-    const [boat, pilotInst] = await Promise.all([
-      instantiateModel(m.url, {
-        rotateY: m.rotateY,
-        targetLength: 7.4,
-        groundY: -0.52, // sit keel solidly below waterline when root.y = 0.25
-      }),
-      instantiateModel(MODEL_MANIFEST.walkerAnimated.url, {
-        rotateY: Math.PI,
-        targetHeight: 1.66,
-        groundY: 0,
-        skinned: true,
-      }),
-    ]);
-    if (this.disposed) return;
-
-    // Subtle crisp satin marine finish
-    boat.group.traverse((obj) => {
-      const mesh = obj as THREE.Mesh;
-      if (!mesh.isMesh) return;
-      const ms = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-      for (const mat of ms) {
-        const std = mat as THREE.MeshStandardMaterial;
-        std.roughness = 0.36;
-        std.metalness = 0.14;
-      }
-    });
-
-    const hull = new THREE.Group();
-    hull.add(boat.group);
-
-    // Coastal turquoise night accent LED strip cleanly along upper cabin roof rail (zero hull z-fighting!)
-    const glowMats: THREE.MeshStandardMaterial[] = [];
-    const stripMat = new THREE.MeshStandardMaterial({
-      color: 0x08d9d6,
-      emissive: 0x08d9d6,
-      emissiveIntensity: 0.65,
-      roughness: 0.2,
-    });
-    glowMats.push(stripMat);
+  /** Door lettering projected onto the body sides so it follows the panel curvature */
+  private addTaxiLivery(car: THREE.Group): void {
+    const c = document.createElement('canvas');
+    c.width = 512;
+    c.height = 128;
+    const x = c.getContext('2d')!;
+    x.fillStyle = '#ffffff';
+    x.textAlign = 'center';
+    x.font = 'bold 74px sans-serif';
+    x.fillText('MAI LINH', 256, 70);
+    x.fillStyle = '#ffd84a';
+    x.font = 'bold 38px sans-serif';
+    x.fillText('TAXI  0236 3 56 56 56', 256, 116);
+    const map = new THREE.CanvasTexture(c);
+    map.colorSpace = THREE.SRGBColorSpace;
+    map.anisotropy = 8;
+    const mat = new THREE.MeshStandardMaterial({ map, transparent: true, roughness: 0.3, polygonOffset: true, polygonOffsetFactor: -2, depthWrite: false });
+    car.updateMatrixWorld(true);
+    const inv = car.matrixWorld.clone().invert();
+    const ray = new THREE.Raycaster(), o = new THREE.Vector3(), d = new THREE.Vector3();
+    const W = 1.5, H = 0.375, NX = 12, NY = 4;
     for (const s of [-1, 1]) {
-      const strip = new THREE.Mesh(new THREE.BoxGeometry(0.045, 0.05, 4.9), stripMat);
-      strip.position.set(s * 0.86, 0.72, 0.55);
-      hull.add(strip);
+      const g = new THREE.PlaneGeometry(W, H, NX, NY), p = g.attributes.position;
+      let last = 0.86;
+      for (let i = 0; i < p.count; i++) {
+        // text runs front-to-back on the left, back-to-front on the right
+        const z = 0.12 - s * p.getX(i), y = 0.7 + p.getY(i);
+        ray.set(o.set(s * 3, y, z).applyMatrix4(car.matrixWorld), d.set(-s, 0, 0).transformDirection(car.matrixWorld));
+        const hit = ray.intersectObject(car, true)[0];
+        const hx = hit ? Math.abs(hit.point.applyMatrix4(inv).x) : last;
+        if (hx > 0.6) last = hx;
+        p.setXYZ(i, s * (last + 0.006), y, z);
+      }
+      g.computeVertexNormals();
+      car.add(new THREE.Mesh(g, mat));
     }
+  }
 
-    // Navigation lights flush on wheelhouse roof corners + masthead light on short stainless mast
-    const nav = (hex: number, x: number, y: number, z: number) => {
-      const nm = new THREE.MeshStandardMaterial({ color: hex, emissive: hex, emissiveIntensity: 1.1, roughness: 0.2 });
-      glowMats.push(nm);
-      const b = new THREE.Mesh(new THREE.SphereGeometry(0.042, 10, 8), nm);
-      b.position.set(x, y, z);
-      hull.add(b);
-    };
-    const mastMat = new THREE.MeshStandardMaterial({ color: 0xcbd5e1, metalness: 0.85, roughness: 0.25 });
-    const navMast = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.022, 0.48, 8), mastMat);
-    navMast.position.set(0, 1.32, -0.58);
-    hull.add(navMast);
-    nav(0xff2e2e, -0.46, 1.13, -0.55);
-    nav(0x28f070, 0.46, 1.13, -0.55);
-    nav(0xfff4d4, 0, 1.58, -0.58);
+  private async loadBoatGLB(): Promise<void> {
+    const [[near], rig, clips] = await Promise.all([buildFishingBoat(), loadRig('m_track'), loadClips()]);
+    if (this.disposed) return;
+    const { mat, uniforms } = createFleetMaterial();
+    const S = 0.76;
+    const hull = new THREE.Group();
+    const boat = Vehicles.mesh(near, mat);
+    boat.scale.setScalar(S);
+    boat.position.y = -0.25;
+    hull.add(boat);
 
-    // Stern Vietnamese red-star flag on stainless mast mounted flush to rear deck
+    // Tiller and rudder at the stern
+    const rudder = new THREE.Group();
+    rudder.position.set(0, -0.27, 4.3);
+    rudder.add(
+      Vehicles.mesh(
+        mergeSurf([
+          surf(new THREE.BoxGeometry(0.06, 1.1, 0.42).translate(0, -0.35, 0.14), 0x7a2320, 0.6),
+          surf(new THREE.CylinderGeometry(0.035, 0.035, 1.2, 8).translate(0, 0.55, 0), 0x6b4a2c, 0.7),
+          surf(new THREE.CylinderGeometry(0.028, 0.035, 1.15, 8).rotateX(Math.PI / 2 - 0.12).translate(0, 1.15, -0.52), 0x8a6238, 0.65),
+        ]),
+        mat
+      )
+    );
+    hull.add(rudder);
+
     const flag = M.createVietnamFlagMesh(0.95, 0.62, 1.45);
-    flag.group.position.set(0, 0.84, boat.size.z * 0.45);
+    flag.group.position.set(0.55, 0.48, 4.0);
     hull.add(flag.group);
 
-    // Aft open helm bench & steering console so pilot sits cleanly behind controls with zero floating!
-    const helmGroup = new THREE.Group();
-    helmGroup.position.set(0, 0.84, 1.72);
-    const consoleMat = new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.42, metalness: 0.1 });
-    const cushionMat = new THREE.MeshStandardMaterial({ color: 0x1e3a5f, roughness: 0.72 });
-    const seatBase = new THREE.Mesh(new THREE.BoxGeometry(0.68, 0.38, 0.52), consoleMat);
-    seatBase.position.set(0, 0.19, 0.16);
-    const seatCush = new THREE.Mesh(new THREE.BoxGeometry(0.64, 0.08, 0.50), cushionMat);
-    seatCush.position.set(0, 0.42, 0.16);
-    const seatBack = new THREE.Mesh(new THREE.BoxGeometry(0.64, 0.36, 0.08), cushionMat);
-    seatBack.position.set(0, 0.59, 0.38);
-    const helmPed = new THREE.Mesh(new THREE.BoxGeometry(0.54, 0.56, 0.28), consoleMat);
-    helmPed.position.set(0, 0.28, -0.44);
-    const wheelRing = new THREE.Mesh(new THREE.TorusGeometry(0.14, 0.018, 8, 18), mastMat);
-    wheelRing.position.set(0, 0.60, -0.26);
-    wheelRing.rotation.x = -0.55;
-    helmGroup.add(seatBase, seatCush, seatBack, helmPed, wheelRing);
-    hull.add(helmGroup);
-
-    // Stern rudder & spinning bronze/steel prop cleanly below waterline behind transom
-    const rudderGroup = new THREE.Group();
-    rudderGroup.position.set(0, -0.25, boat.size.z * 0.48);
-    const blade = new THREE.Mesh(
-      new THREE.BoxGeometry(0.05, 0.42, 0.32),
-      new THREE.MeshStandardMaterial({ color: 0x334155, metalness: 0.7, roughness: 0.35 })
-    );
-    blade.position.z = 0.16;
-    rudderGroup.add(blade);
-    const prop = new THREE.Mesh(
-      new THREE.BoxGeometry(0.42, 0.08, 0.04),
-      new THREE.MeshStandardMaterial({ color: 0xd4a438, metalness: 0.9, roughness: 0.22 })
-    );
-    prop.position.set(0, 0.02, -0.05);
-    rudderGroup.add(prop);
-    hull.add(rudderGroup);
-
-    // Seated pilot cleanly on the cushioned helm seat
-    styleWalkerMaterial(pilotInst.group, {
-      shirt: 0xf4f5f2,
-      collar: 0x164e63,
-      shorts: 0x1e3a5f,
-      skin: 0xc8926e,
-      shoes: 0x1e2228,
-      hair: 0x171412,
-      key: 'boat-pilot',
-    });
-    const pilotMixer = new THREE.AnimationMixer(pilotInst.group);
-    const sitClip = pilotInst.animations.find((c) => c.name === 'Driving_Loop') ?? pilotInst.animations.find((c) => c.name === 'Sitting_Idle_Loop');
-    if (sitClip) {
-      pilotMixer.clipAction(sitClip).play();
-      pilotMixer.update(0.1);
-    }
-    pilotInst.group.scale.setScalar(0.84);
-    pilotInst.group.position.set(0, 0.90, 1.88);
-    hull.add(pilotInst.group);
+    dressRig(rig, 'LOD0', { hat: 'nonla', shirt: 0x2f5f7c });
+    const mixer = new THREE.AnimationMixer(rig.group);
+    const idle = clips.get('m_idle');
+    if (idle) mixer.clipAction(idle).play();
+    mixer.update(0.1);
+    rig.group.position.set(0.28, 0.15, 3.1);
+    hull.add(rig.group);
 
     this.boatHullGroup = hull;
     this.boatFlagCloth = flag.cloth;
-    this.boatRudder = rudderGroup;
-    this.boatProp = prop;
-    this.boatGlowMats = glowMats;
-    this.boatPilotMixer = pilotMixer;
-    this.boatLoaded = true;
+    this.boatRudder = rudder;
+    this.boatUniforms = uniforms;
+    this.boatMixer = mixer;
     this.fallbackBoatLight = null;
     this.replaceModeContents('boat', [], hull);
   }
 
   private async loadPlaneGLB(): Promise<void> {
-    const m = MODEL_MANIFEST.airplane;
-    const plane = await instantiateModel(m.url, {
-      rotateY: m.rotateY,
-      targetLength: 10.6, // matches 11m wingspan & contrail tips ±5.2m
-      groundY: 0.62, // elevates belly cleanly above twin seaplane floats resting at y=0
-    });
+    const url = './models/aircraft/seaplane.glb';
+    const [parts, gltf] = await Promise.all([loadFleetParts(url), loadGLTF(url)]);
     if (this.disposed) return;
+    let map: THREE.Texture | null = null;
+    gltf.scene.traverse((o) => (map ??= ((o as THREE.Mesh).material as THREE.MeshStandardMaterial | undefined)?.map ?? null));
+    const { mat } = createFleetMaterial({ map });
+    const plane = new THREE.Group();
+    const hub = new THREE.Vector3(0, 2.0509, -3.5588);
+    const rotor = Vehicles.mesh(parts.get('rotor')!.clone().translate(-hub.x, -hub.y, -hub.z), mat);
+    rotor.position.copy(hub);
+    plane.add(Vehicles.mesh(parts.get('body')!, mat), rotor);
 
-    // Hide wheeled landing gear & capture animated control surfaces (GLTFLoader strips '.' from names!)
-    // Upgrade Sketchbook airplane.glb finish with glossy pearl-white clearcoat, charcoal propeller,
-    // and Da Nang coastal blue trim accents matching the twin seaplane floats.
-    const hullCoat = new THREE.MeshPhysicalMaterial({
-      color: 0xf4f7fa,
-      roughness: 0.28,
-      metalness: 0.18,
-      clearcoat: 0.85,
-      clearcoatRoughness: 0.12,
-    });
-    const trimBlue = new THREE.MeshPhysicalMaterial({
-      color: 0x0b5ea8,
-      roughness: 0.26,
-      metalness: 0.26,
-      clearcoat: 0.9,
-      clearcoatRoughness: 0.1,
-    });
-    const propMat = new THREE.MeshStandardMaterial({
-      color: 0x262d36,
-      roughness: 0.36,
-      metalness: 0.58,
-    });
-    plane.group.traverse((obj) => {
-      if (/^wheel_fl/i.test(obj.name)) {
-        obj.visible = false;
-        return;
-      }
-      const mesh = obj as THREE.Mesh;
-      if (!mesh.isMesh) return;
-      const pname = mesh.parent?.name ?? '';
-      if (/^rotor/i.test(mesh.name) || /^rotor/i.test(pname)) {
-        mesh.material = propMat;
-      } else if (/^(rudder|aileron|elevator)/i.test(mesh.name) || /^(rudder|aileron|elevator)/i.test(pname)) {
-        mesh.material = trimBlue;
-      } else {
-        mesh.material = hullCoat;
-      }
-    });
-
-    const rotorNode = plane.group.getObjectByName('rotor_parent') ?? plane.group.getObjectByName('rotor') ?? null;
-    const aileronL = plane.group.getObjectByName('aileron_parentL') ?? plane.group.getObjectByName('aileronL');
-    const aileronR = plane.group.getObjectByName('aileron_parentR') ?? plane.group.getObjectByName('aileronR');
-    const elevatorL = plane.group.getObjectByName('elevator_parentL') ?? plane.group.getObjectByName('elevatorL');
-    const elevatorR = plane.group.getObjectByName('elevator_parentR') ?? plane.group.getObjectByName('elevatorR');
-    const rudder = plane.group.getObjectByName('rudder_parent') ?? plane.group.getObjectByName('rudder');
-
-    // Subtle radial-gradient blurred spinning prop disc
-    let propDisc: THREE.Mesh | null = null;
-    if (rotorNode) {
-      const wp = new THREE.Vector3();
-      rotorNode.getWorldPosition(wp);
-      const discCanvas = document.createElement('canvas');
-      discCanvas.width = discCanvas.height = 128;
-      const dctx = discCanvas.getContext('2d')!;
-      const grad = dctx.createRadialGradient(64, 64, 8, 64, 64, 64);
-      grad.addColorStop(0, 'rgba(30,36,44,0.0)');
-      grad.addColorStop(0.65, 'rgba(40,48,58,0.22)');
-      grad.addColorStop(0.95, 'rgba(220,230,240,0.28)');
-      grad.addColorStop(1, 'rgba(30,36,44,0.0)');
-      dctx.fillStyle = grad;
-      dctx.fillRect(0, 0, 128, 128);
-      const dtex = new THREE.CanvasTexture(discCanvas);
-      propDisc = new THREE.Mesh(
-        new THREE.CircleGeometry(1.52, 36),
-        new THREE.MeshBasicMaterial({
-          map: dtex,
-          transparent: true,
-          opacity: 0.35,
-          side: THREE.DoubleSide,
-          depthWrite: false,
-        })
-      );
-      propDisc.position.set(wp.x, wp.y, wp.z - 0.05);
-      plane.group.add(propDisc);
-    }
-
-    // Kitbash twin sculpted aerodynamic seaplane pontoons/floats + struts cleanly beneath fuselage
-    const floats = this.buildSeaplaneFloats();
-    plane.group.add(floats);
-
-    // Wingtip & tail aviation nav strobes seated accurately on scaled wing/fin tips
-    this.planeRedStrobe = new THREE.MeshBasicMaterial({ color: 0xff3b30 });
-    this.planeGreenStrobe = new THREE.MeshBasicMaterial({ color: 0x34f57a });
-    this.planeTailStrobe = new THREE.MeshBasicMaterial({ color: 0xffffff });
-    const bulb = (mat: THREE.Material, x: number, y: number, z: number) => {
-      const b = new THREE.Mesh(new THREE.SphereGeometry(0.062, 10, 8), mat);
-      b.position.set(x, y, z);
-      plane.group.add(b);
-    };
-    bulb(this.planeRedStrobe, -5.24, 2.20, -0.34);
-    bulb(this.planeGreenStrobe, 5.24, 2.20, -0.34);
-    bulb(this.planeTailStrobe, 0, 5.18, 3.38);
-
-    this.planeRotor = rotorNode;
-    this.planePropDisc = propDisc;
-    this.planeAileronL = aileronL ? { node: aileronL, base: aileronL.quaternion.clone() } : null;
-    this.planeAileronR = aileronR ? { node: aileronR, base: aileronR.quaternion.clone() } : null;
-    this.planeElevatorL = elevatorL ? { node: elevatorL, base: elevatorL.quaternion.clone() } : null;
-    this.planeElevatorR = elevatorR ? { node: elevatorR, base: elevatorR.quaternion.clone() } : null;
-    this.planeRudder = rudder ? { node: rudder, base: rudder.quaternion.clone() } : null;
-    this.planeLoaded = true;
-    this.replaceModeContents('plane', [], plane.group);
-  }
-
-  /** Sculpted twin Da Nang coastal seaplane floats/pontoons resting at y=0, mounted via airfoil struts. */
-  private buildSeaplaneFloats(): THREE.Group {
-    const g = new THREE.Group();
-    const hullMat = new THREE.MeshPhysicalMaterial({
-      color: 0xeef2f5,
-      roughness: 0.28,
-      metalness: 0.22,
-      clearcoat: 0.85,
-      clearcoatRoughness: 0.12,
-    });
-    const stripeMat = new THREE.MeshPhysicalMaterial({
-      color: 0x0b5ea8,
-      roughness: 0.26,
-      metalness: 0.28,
-      clearcoat: 0.9,
-    });
-    const deckPadMat = new THREE.MeshStandardMaterial({ color: 0x22262b, roughness: 0.88 });
-    const strutMat = new THREE.MeshStandardMaterial({ color: 0x9aa4b0, metalness: 0.72, roughness: 0.3 });
-
-    const floatGeo = M.loft(
-      [
-        { c: [0, 0.34, -2.95], rx: 0.03, ry: 0.03 },
-        { c: [0, 0.29, -2.6], rx: 0.17, ry: 0.16, n: 2.3 },
-        { c: [0, 0.25, -1.6], rx: 0.28, ry: 0.25, n: 2.8 },
-        { c: [0, 0.24, 0.25], rx: 0.28, ry: 0.24, n: 2.8 },
-        { c: [0, 0.29, 0.45], rx: 0.26, ry: 0.19, n: 2.6 }, // hydroplaning step
-        { c: [0, 0.36, 2.35], rx: 0.10, ry: 0.11 },
-        { c: [0, 0.38, 2.65], rx: 0.03, ry: 0.04 },
-      ],
-      'z',
-      20
+    // Blurred propeller disc
+    const cv = document.createElement('canvas');
+    cv.width = cv.height = 128;
+    const x = cv.getContext('2d')!;
+    const grad = x.createRadialGradient(64, 64, 8, 64, 64, 64);
+    grad.addColorStop(0, 'rgba(30,36,44,0.0)');
+    grad.addColorStop(0.65, 'rgba(40,48,58,0.22)');
+    grad.addColorStop(0.93, 'rgba(230,220,190,0.3)');
+    grad.addColorStop(1, 'rgba(30,36,44,0.0)');
+    x.fillStyle = grad;
+    x.fillRect(0, 0, 128, 128);
+    const disc = new THREE.Mesh(
+      new THREE.CircleGeometry(1.14, 36),
+      new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(cv), transparent: true, opacity: 0.35, side: THREE.DoubleSide, depthWrite: false })
     );
+    disc.position.copy(hub);
+    plane.add(disc);
 
-    const makeStrut = (a: THREE.Vector3, b: THREE.Vector3, r: number) => {
-      const len = a.distanceTo(b);
-      const s = new THREE.Mesh(new THREE.CylinderGeometry(r, r, len, 8), strutMat);
-      s.position.copy(a).addScaledVector(b.clone().sub(a), 0.5);
-      s.quaternion.setFromUnitVectors(this.yAxis, b.clone().sub(a).normalize());
-      s.castShadow = true;
-      return s;
+    // Wingtip & tail strobes
+    const bulb = (m: THREE.Material, px: number, py: number, pz: number): void => {
+      const b = new THREE.Mesh(new THREE.SphereGeometry(0.055, 10, 8), m);
+      b.position.set(px, py, pz);
+      plane.add(b);
     };
+    const body = parts.get('body')!;
+    const tip = (pick: (v: THREE.Vector3) => number): THREE.Vector3 => {
+      const p = body.attributes.position, v = new THREE.Vector3(), best = new THREE.Vector3();
+      let m = -Infinity;
+      for (let i = 0; i < p.count; i++) if (pick(v.fromBufferAttribute(p, i)) > m) { m = pick(v); best.copy(v); }
+      return best;
+    };
+    const l = tip((v) => -v.x), r = tip((v) => v.x), t = tip((v) => v.y + v.z);
+    bulb(this.planeRedStrobe, l.x, l.y, l.z);
+    bulb(this.planeGreenStrobe, r.x, r.y, r.z);
+    bulb(this.planeTailStrobe, t.x, t.y, t.z);
 
-    for (const side of [-1, 1]) {
-      const fx = side * 1.15;
-      const pontoon = new THREE.Mesh(floatGeo, hullMat);
-      pontoon.position.x = fx;
-      pontoon.castShadow = true;
-      pontoon.receiveShadow = true;
-      g.add(pontoon);
-
-      // Coastal blue waterline accent stripe along outer flank
-      const stripe = new THREE.Mesh(new THREE.BoxGeometry(0.03, 0.075, 4.4), stripeMat);
-      stripe.position.set(fx + side * 0.275, 0.29, -0.2);
-      g.add(stripe);
-
-      // Black rubber bow bumper & non-slip top walkway pad
-      const bumper = new THREE.Mesh(new THREE.SphereGeometry(0.08, 10, 8), deckPadMat);
-      bumper.position.set(fx, 0.33, -2.92);
-      g.add(bumper);
-
-      const pad = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.025, 2.1), deckPadMat);
-      pad.position.set(fx, 0.49, -0.5);
-      g.add(pad);
-
-      // Streamlined struts terminating cleanly inside fuselage belly & nose/main gear brackets
-      g.add(makeStrut(new THREE.Vector3(fx, 0.44, -1.95), new THREE.Vector3(side * 0.12, 0.98, -2.18), 0.03));
-      g.add(makeStrut(new THREE.Vector3(fx, 0.44, 0.06), new THREE.Vector3(side * 0.7, 0.98, 0.06), 0.036));
-      g.add(makeStrut(new THREE.Vector3(fx, 0.44, -1.25), new THREE.Vector3(side * 0.7, 0.98, 0.06), 0.024));
-      g.add(makeStrut(new THREE.Vector3(fx, 0.44, -1.25), new THREE.Vector3(side * 0.12, 0.98, -2.18), 0.022));
-    }
-
-    // Horizontal aluminum spreader bars joining twin floats at nose & main gear stations
-    g.add(makeStrut(new THREE.Vector3(-1.15, 0.42, -1.95), new THREE.Vector3(1.15, 0.42, -1.95), 0.03));
-    g.add(makeStrut(new THREE.Vector3(-1.15, 0.42, 0.06), new THREE.Vector3(1.15, 0.42, 0.06), 0.032));
-    return g;
+    this.planeRotor = rotor;
+    this.planePropDisc = disc;
+    this.replaceModeContents('plane', [], plane);
   }
 
   // ---------------------------------------------------------------------------
@@ -1262,8 +876,7 @@ export class Vehicles {
   public dispose(): void {
     this.disposed = true;
     this.walkMixer?.stopAllAction();
-    this.bikeRiderMixer?.stopAllAction();
-    this.boatPilotMixer?.stopAllAction();
+    this.boatMixer?.stopAllAction();
     this.root.removeFromParent();
     this.effectsGroup.removeFromParent();
   }

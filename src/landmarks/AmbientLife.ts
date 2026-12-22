@@ -3,113 +3,18 @@ import { latLonToWorld } from '../core/geo';
 import type { RoadsData, WorldQuery } from '../core/types';
 import { quality } from '../render/quality';
 import * as M from '../render/models';
-import { LodInstances } from '../render/LodInstances';
-import { instantiateModel, MODEL_MANIFEST } from '../render/gltfAssets';
-import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
-import { styleWalkerMaterial } from '../gameplay/Vehicles';
-
-/**
- * Workaround for KHR_mesh_quantization Int16Array clamping in gltfAssets.extractInstancedMeshes():
- * converts position/normal/uv/color attributes to Float32Array BEFORE applying world matrices
- * and merging per material bucket.
- */
-function extractFloatInstancedMeshes(
-  group: THREE.Object3D
-): { geometry: THREE.BufferGeometry; material: THREE.Material }[] {
-  group.updateMatrixWorld(true);
-  const invRoot = new THREE.Matrix4().copy(group.matrixWorld).invert();
-  const relMat = new THREE.Matrix4();
-
-  const buckets = new Map<string, { material: THREE.Material; geos: THREE.BufferGeometry[] }>();
-
-  const toFloatAttr = (attr: THREE.BufferAttribute): THREE.Float32BufferAttribute => {
-    const arr = new Float32Array(attr.count * attr.itemSize);
-    for (let i = 0; i < attr.count; i++) {
-      for (let k = 0; k < attr.itemSize; k++) {
-        arr[i * attr.itemSize + k] = attr.getComponent(i, k);
-      }
-    }
-    return new THREE.Float32BufferAttribute(arr, attr.itemSize);
-  };
-
-  group.traverse((obj) => {
-    const mesh = obj as THREE.Mesh;
-    if (!mesh.isMesh || !mesh.visible || Array.isArray(mesh.material)) return;
-    const mat = mesh.material as THREE.MeshStandardMaterial;
-    relMat.multiplyMatrices(invRoot, mesh.matrixWorld);
-
-    const src = mesh.geometry.index ? mesh.geometry.toNonIndexed() : mesh.geometry;
-    const posSrc = src.attributes.position as THREE.BufferAttribute | undefined;
-    if (!posSrc) return;
-    const count = posSrc.count;
-
-    const g = new THREE.BufferGeometry();
-    g.setAttribute('position', toFloatAttr(posSrc));
-    if (src.attributes.normal) {
-      g.setAttribute('normal', toFloatAttr(src.attributes.normal as THREE.BufferAttribute));
-    } else {
-      g.computeVertexNormals();
-    }
-    if (src.attributes.uv) {
-      g.setAttribute('uv', toFloatAttr(src.attributes.uv as THREE.BufferAttribute));
-    } else {
-      g.setAttribute('uv', new THREE.Float32BufferAttribute(new Float32Array(count * 2), 2));
-    }
-    if (mat.vertexColors) {
-      if (src.attributes.color) {
-        g.setAttribute('color', toFloatAttr(src.attributes.color as THREE.BufferAttribute));
-      } else {
-        g.setAttribute('color', new THREE.Float32BufferAttribute(new Float32Array(count * 3).fill(1), 3));
-      }
-    }
-    if (mesh.geometry.index) src.dispose();
-
-    g.applyMatrix4(relMat);
-    if (relMat.determinant() < 0) {
-      for (const attr of Object.values(g.attributes) as THREE.BufferAttribute[]) {
-        for (let i = 0; i < count; i += 3) {
-          for (let k = 0; k < attr.itemSize; k++) {
-            const tmp = attr.getComponent(i, k);
-            attr.setComponent(i, k, attr.getComponent(i + 1, k));
-            attr.setComponent(i + 1, k, tmp);
-          }
-        }
-      }
-    }
-
-    const key = mat.uuid;
-    let bucket = buckets.get(key);
-    if (!bucket) {
-      bucket = { material: mat, geos: [] };
-      buckets.set(key, bucket);
-    }
-    bucket.geos.push(g);
-  });
-
-  const out: { geometry: THREE.BufferGeometry; material: THREE.Material }[] = [];
-  for (const { material, geos } of buckets.values()) {
-    const merged = geos.length === 1 ? geos[0] : mergeGeometries(geos, false);
-    if (merged) {
-      if (geos.length > 1) geos.forEach((g) => g.dispose());
-      merged.computeBoundingSphere();
-      merged.computeBoundingBox();
-      out.push({ geometry: merged, material });
-    } else {
-      for (const g of geos) {
-        g.computeBoundingSphere();
-        g.computeBoundingBox();
-        out.push({ geometry: g, material });
-      }
-    }
-  }
-  return out;
-}
+import { createFleetMaterial, loadFleetParts, LodFleet, type FleetUniforms } from '../render/fleet';
+import { addAlloys, buildBasketBoat, buildBus, buildCyclo, buildDragonCruise, buildFishingBoat, buildTaxiSign, CYCLO_SEAT } from '../render/daNangFleet';
+import { bakeSeated, CrowdType, type Headwear, type PersonName, type SeatPose } from '../render/people';
 
 interface PathSample {
   points: [number, number][];
   cumLen: number[];
   totalLen: number;
   width: number;
+  oneway: boolean;
+  /** height of the drawn carriageway above ground; undefined on the hero bridges (their decks are queried) */
+  lift?: number;
 }
 
 interface TrafficAgent {
@@ -118,14 +23,26 @@ interface TrafficAgent {
   dir: 1 | -1;
   speed: number;
   laneOffset: number;
-  kind: 'motorbike' | 'car';
-  variant: number; // 0..4 for cars, 0 for vespa
-  colorIdx: number;
+  bike: boolean;
+  /** index into RIDERS or CARS */
+  variant: number;
+  color: number;
   typeIdx: number;
+  yaw: number;
+  /** current speed (eases towards `speed`, slows behind the vehicle ahead) */
+  cur: number;
+  length: number;
+  /** sideways slip left over from changing road, fades out */
+  ox: number;
+  oz: number;
+  x: number;
+  z: number;
+  want: number;
 }
 
 interface BoatAgent {
-  group: THREE.Group;
+  fleet: number;
+  color: THREE.Color;
   xCenter: number;
   zStart: number;
   zEnd: number;
@@ -133,11 +50,10 @@ interface BoatAgent {
   dir: 1 | -1;
   speed: number;
   phase: number;
-  isCruise: boolean;
-  isBasket?: boolean;
-  cabinMats: THREE.MeshStandardMaterial[];
-  trimMats: THREE.MeshStandardMaterial[];
-  flagCloth?: THREE.Mesh;
+  kind: 'cruise' | 'fishing' | 'anchored' | 'basket';
+  scale: number;
+  yaw: number;
+  flag?: { group: THREE.Group; cloth: THREE.Mesh };
 }
 
 interface SeabirdAgent {
@@ -152,79 +68,58 @@ interface SeabirdAgent {
   scale: number;
 }
 
-interface InstancedFleetBucket {
-  mesh: THREE.InstancedMesh;
-  isPaint: boolean;
-}
+/** Mirrors ROAD_Y_OFFSET in RoadSystem */
+const ROAD_LIFT: Record<string, number> = { residential: 0.24, tertiary: 0.28, secondary: 0.32, primary: 0.38, trunk: 0.42 };
 
-interface InstancedFleet {
-  buckets: InstancedFleetBucket[];
-  emissiveMats: THREE.MeshStandardMaterial[];
-  cap: number;
-  count: number;
-}
+const lin = (h: number): THREE.Color => new THREE.Color(h);
 
-interface NearPedRig {
-  group: THREE.Group;
-  kind: 'ual' | 'modular';
-  mixer?: THREE.AnimationMixer;
-  walkAction?: THREE.AnimationAction;
-  bones?: {
-    hips?: THREE.Object3D;
-    torso?: THREE.Object3D;
-    uLegL?: THREE.Object3D;
-    lLegL?: THREE.Object3D;
-    uLegR?: THREE.Object3D;
-    lLegR?: THREE.Object3D;
-    uArmL?: THREE.Object3D;
-    lArmL?: THREE.Object3D;
-    uArmR?: THREE.Object3D;
-    lArmR?: THREE.Object3D;
-  };
-  basePosY?: number;
-  baseQuats?: Map<string, THREE.Quaternion>;
-  phase: number;
-}
+const BIKE_COLORS = [0x9c1620, 0x15181c, 0xb9bec4, 0x16407a, 0xe9e6de, 0x1d2126, 0x6d1218, 0x3e4a52, 0xe4e6e8, 0x0f5e63].map(lin);
+const SHIRTS = [0xd9d6cc, 0x2c4257, 0x8c2f2a, 0x3e5a45, 0xb7a98d, 0x24282e, 0x8aa0b0, 0xcfa7a0, 0x5c7ea6, 0xe8e4da, 0xa8543a, 0x6c6a86].map(lin);
+const AO_DAI = [0xf4f2ee, 0xe9b7c4, 0xf4f2ee, 0x9ec7dc, 0xb5202c, 0xf0dc9a].map(lin);
 
-const BIKE_COLORS = [
-  0xa31621, // Vietnamese crimson
-  0x181c22, // Obsidian black
-  0xc8cdd2, // Metallic silver
-  0x1f4f46, // Emerald teal
-  0xeae7df, // Pearl cream
-  0x1b3a63, // Coastal navy
-  0xb8562b, // Terracotta
+const MAI_LINH = 0x00843f, VINASUN = 0xf1f3f4, XANH_SM = 0x12b5b2;
+/** [paint, roof sign colour or 0 for private cars] */
+const LIVERY: [THREE.Color, THREE.Color | null][] = (
+  [[MAI_LINH, 0x39d17c], [0xf0f1f2, 0], [VINASUN, 0xffffff], [0x15181c, 0], [XANH_SM, 0x66fff2], [0xb4bac0, 0], [MAI_LINH, 0x39d17c], [0x7c161c, 0], [VINASUN, 0xff5a48], [0x20395c, 0], [0xe7e4da, 0], [0x4c5258, 0]] as [number, number][]
+).map(([a, b]) => [lin(a), b ? lin(b) : null]);
+const BUS_COLORS = [0xf0b91e, 0x2f8f4e, 0xe8e9e6, 0x2468a8].map(lin);
+
+const V = './models/vehicles/';
+const CARS = ['city', 'camry', 'civic', 'tucson', 'carry', 'sprinter', 'bus', 'cyclo'] as const;
+const BUS = 6, CYCLO = 7;
+/** Traffic mix, repeated */
+const CAR_MIX = [0, 1, 3, 0, 5, 2, 7, 0, 1, 6, 3, 1, 4, 0, 2, 3];
+
+const SCOOTER_POSE: SeatPose = { hip: [0.9, 0.2], lean: 0.1, hand: [0.335, 1.075, -0.215], foot: [0.12, 0.455, -0.1], kneeOut: 0.18, grip: true };
+const DREAM_POSE: SeatPose = { hip: [0.92, 0.24], lean: 0.12, hand: [0.31, 1.06, -0.19], foot: [0.2, 0.41, 0.04], kneeOut: 0.2, grip: true };
+const PILLION_POSE: SeatPose = { hip: [0.965, 0.56], lean: 0.08, hand: [0.17, 1.06, 0.33], foot: [0.21, 0.42, 0.36], kneeOut: 0.32 };
+/** Rider fleets; `dream` = Honda Dream style underbone, otherwise automatic scooter */
+const RIDERS: { who: PersonName; dream: boolean }[] = [
+  { who: 'm_track', dream: false },
+  { who: 'f_hoodie', dream: false },
+  { who: 'm_tee', dream: true },
+  { who: 'f_jacket', dream: false },
+  { who: 'm_office', dream: true },
 ];
-
-const CAR_COLORS = [
-  0x008b45, // Mai Linh emerald green
-  0xf2f4f7, // Vinasun crisp white
-  0xc5ccd2, // Grab silver
-  0x008b45, // Mai Linh emerald green (extra weight for Da Nang!)
-  0xf2f4f7, // Vinasun white
-  0x191d22, // Obsidian black
-  0x8b1a21, // Deep crimson
-  0x1d3b62, // Slate blue
-  0xdca315, // Taxi gold
+const CROWD: { who: PersonName; hat: 'none' | 'nonla'; pants?: number }[] = [
+  { who: 'm_tee', hat: 'nonla' },
+  { who: 'f_top', hat: 'nonla' },
+  { who: 'm_office', hat: 'none' },
+  { who: 'f_aodai', hat: 'nonla', pants: 0xf4f2ee },
+  { who: 'm_track', hat: 'none' },
+  { who: 'f_hoodie', hat: 'none' },
+  { who: 'f_jacket', hat: 'none' },
 ];
-
-const RIDER_JACKETS = [0x2c4257, 0xd9d6cc, 0x6b2a26, 0x3e5a45, 0xb7a98d, 0x1f2329, 0x8aa0b0];
-const SHIRTS = [0xd8d6cf, 0x31485f, 0x8c2f2a, 0x4d6b52, 0xb99a5b, 0x20242b, 0x7c93a8, 0xc9b7a6];
-
-const CAR_FLEET_KEYS = ['hondaCity', 'toyotaCamry', 'hondaCivic', 'hyundaiTucson', 'suzukiCarry'] as const;
-const FAR_CAR_KEYS = ['kenneySedan', 'kenneyTaxi', 'kenneySuv'] as const;
 
 /**
- * Ambient Da Nang City Life powered by open-license GitHub GLBs & batched InstancedMeshes:
- *  - Real Da Nang cars (Honda City, Toyota Camry, Civic, Tucson, Suzuki Carry) in Mai Linh / Vinasun / Grab colors
- *  - Detailed Vespa xe máy scooters (moving & parked) with baked Quaternius riders & helmets
- *  - Far-LOD Kenney vehicles for crisp low-draw-call distant traffic
- *  - Real Han River cruise ships, fast ferries, Vietnamese coastal fishing boats & thuyền thúng basket boats
- *  - Real animated GLB near pedestrians (with nón lá) + upgraded knee-bend GPU-animated distant crowd
- *  - 28 Soaring Coastal Seabirds over My Khe Beach & Son Tra
+ * Ambient Da Nang life. Everything is instanced with real detail levels and one material per model:
+ * scooter / underbone swarms with seated helmeted riders and pillions, Mai Linh / Vinasun / Xanh SM taxis, private cars,
+ * vans, city buses and cyclos; dragon-prowed Han River cruise boats, blue wooden fishing boats, basket boats;
+ * motion-captured pedestrians animated on the GPU; seabirds.
  */
 export class AmbientLife {
   readonly group = new THREE.Group();
+  readonly trafficGroup = new THREE.Group();
 
   private readonly world: WorldQuery;
   private readonly paths: PathSample[] = [];
@@ -232,76 +127,68 @@ export class AmbientLife {
   private readonly boats: BoatAgent[] = [];
   private readonly birds: SeabirdAgent[] = [];
   private disposed = false;
-
-  readonly trafficGroup = new THREE.Group();
   private readonly boatsGroup = new THREE.Group();
 
-  // Real GLB instanced fleets (shared between moving + parked vehicles!)
-  private carFleets: (InstancedFleet | null)[] = [null, null, null, null, null];
-  private farCarFleets: (InstancedFleet | null)[] = [null, null, null];
-  private vespaFleet: InstancedFleet | null = null;
-  private riderMeshes: THREE.InstancedMesh[] = []; // baked Driving_Loop walker + half-helmet (2-3 draw calls)
+  private readonly low = quality.level === 'low';
+  private readonly countMotorbikes = this.low ? 60 : 130;
+  private readonly countCars = this.low ? 28 : 64;
+  private readonly nearDist = this.low ? 24 : 36;
+  private readonly crowdNear = this.low ? 16 : 30;
+  private readonly crowdMax = this.low ? 24 : 64;
 
-  // Lightweight fallback LodInstances (used during async GLB load & far scooter silhouettes)
-  private farBikes!: LodInstances;
-  private fallbackBikes!: LodInstances;
-  private fallbackBikeRiders!: LodInstances;
-  private fallbackCars!: LodInstances;
-  private fallbackParkedBikes!: LodInstances;
-  private fallbackParkedCars!: LodInstances;
-  private bikeU!: M.ModelUniforms;
-  private carU!: M.ModelUniforms;
-  private trafficGlbsReady = false;
-  private farCarsReady = false;
-  private vespaReady = false;
+  private readonly fleetMat = createFleetMaterial();
+  private readonly boatMat = createFleetMaterial();
+  /** scooter, underbone (procedural stand-ins until the models arrive) */
+  private bikes: LodFleet[] = [];
+  private cars: LodFleet[] = [];
+  private riders: (LodFleet | null)[] = [];
+  private pillion: LodFleet | null = null;
+  private cycloCrew: LodFleet[] = [];
+  private signs: LodFleet | null = null;
+  private readonly signPos: THREE.Vector3[] = [];
+  private boatFleets: LodFleet[] = [];
+  private crowd: CrowdType[] = [];
+  private fallbackU!: M.ModelUniforms;
 
-  // Pedestrians: near real cloned GLB rigs + distant upgraded GPU-animated crowd
-  private readonly nearPedsGroup = new THREE.Group();
-  private nearPeds: NearPedRig[] = [];
-  private walkers!: THREE.InstancedMesh;
-  private walkerU!: M.ModelUniforms;
-
-  private readonly spots: { x: number; z: number; yaw: number; car: boolean; variant: number; tint: number }[] = [];
+  private readonly spots: { x: number; z: number; yaw: number; car: boolean; variant: number; tint: number; y?: number }[] = [];
   private readonly walkPaths: { ax: number; az: number; bx: number; bz: number; len: number; seed: number }[] = [];
   private nearWalk: number[] = [];
   private nearSpots: typeof this.spots = [];
   private readonly viewer = new THREE.Vector3(1e9, 0, 0);
   private readonly lastParked = new THREE.Vector3(1e9, 0, 0);
+  private readonly spawnPts: { path: number; dist: number; x: number; z: number }[] = [];
+  private nearPts: typeof this.spawnPts = [];
+  /** onward roads per path end: [path * 2] = end of the polyline, [path * 2 + 1] = start */
+  private readonly links: { path: number; dir: 1 | -1 }[][] = [];
+  private readonly lastSpawn = new THREE.Vector3(1e9, 0, 0);
+  private spawnR = 0;
+  private frame = 0;
   private readonly frustum = new THREE.Frustum();
+  private readonly sphere = new THREE.Sphere();
 
-  // Instanced flapping seabirds (2 draw calls total)
   private birdLeftWings!: THREE.InstancedMesh;
   private birdRightWings!: THREE.InstancedMesh;
 
   private readonly dummy = new THREE.Object3D();
   private readonly dummy2 = new THREE.Object3D();
-  private readonly tmpColor = new THREE.Color();
-  private readonly tmpQuat = new THREE.Quaternion();
-  private readonly xAxis = new THREE.Vector3(1, 0, 0);
-  private readonly yAxis = new THREE.Vector3(0, 1, 0);
-  private readonly zAxis = new THREE.Vector3(0, 0, 1);
-
-  private readonly countMotorbikes = quality.level === 'low' ? 60 : 130;
-  private readonly countCars = quality.level === 'low' ? 28 : 64;
-  private readonly nearCarDist = quality.level === 'low' ? 68 : 95;
-  private readonly nearBikeDist = quality.level === 'low' ? 56 : 75;
-  private readonly nearPedCount = quality.level === 'low' ? 8 : 16;
+  private readonly mat4 = new THREE.Matrix4();
+  private readonly white = new THREE.Color(0xffffff);
 
   constructor(world: WorldQuery, roadsData?: RoadsData) {
     this.world = world;
     this.group.name = 'AmbientLife';
-    this.group.add(this.trafficGroup, this.boatsGroup, this.nearPedsGroup);
+    this.trafficGroup.name = 'Traffic';
+    this.group.add(this.trafficGroup, this.boatsGroup);
 
     this.extractRoadPaths(roadsData);
-    this.buildTrafficDataAndFallbacks();
+    this.buildTraffic();
     this.buildStreetLife(roadsData);
-    this.buildBasketBoats();
+    this.buildBoats();
     this.buildSeabirds();
 
-    // Load all real GLBs asynchronously in parallel
-    void this.loadBoatsGLB();
-    void this.loadTrafficGLBs();
-    void this.loadNearPedestriansGLB();
+    void this.loadTraffic();
+    void this.loadBoats();
+    void this.loadCrowd();
   }
 
   get trafficCount(): number {
@@ -316,7 +203,7 @@ export class AmbientLife {
     return this.birds.length;
   }
 
-  private addPath(points: [number, number][], width: number): void {
+  private addPath(points: [number, number][], width: number, oneway = false, lift?: number): void {
     if (points.length < 2) return;
     const cumLen = [0];
     let total = 0;
@@ -326,8 +213,8 @@ export class AmbientLife {
       total += Math.hypot(dx, dz);
       cumLen.push(total);
     }
-    if (total < 140) return;
-    this.paths.push({ points, cumLen, totalLen: total, width });
+    if (total < 60) return;
+    this.paths.push({ points, cumLen, totalLen: total, width, oneway, lift });
   }
 
   private extractRoadPaths(roadsData?: RoadsData): void {
@@ -341,9 +228,9 @@ export class AmbientLife {
       const candidates = roadsData.roads
         .filter(
           (r) =>
-            (r.cls === 'primary' || r.cls === 'secondary' || r.cls === 'trunk') &&
+            (r.cls === 'primary' || r.cls === 'secondary' || r.cls === 'trunk' || r.cls === 'tertiary') &&
             !r.bridge &&
-            r.points.length >= 3
+            r.points.length >= 2
         )
         .map((r) => {
           let len = 0;
@@ -352,12 +239,11 @@ export class AmbientLife {
           }
           return { road: r, len };
         })
-        .filter((c) => c.len >= 220)
-        .sort((a, b) => b.len - a.len)
-        .slice(0, 70);
+        .filter((c) => c.len >= 60)
+        .sort((a, b) => b.len - a.len);
 
       for (const c of candidates) {
-        this.addPath(c.road.points, Math.max(8, c.road.width || 12));
+        this.addPath(c.road.points, Math.max(7, c.road.width || 12), c.road.oneway === true, ROAD_LIFT[c.road.cls]);
       }
     }
 
@@ -388,116 +274,106 @@ export class AmbientLife {
     };
   }
 
-  private buildTrafficDataAndFallbacks(): void {
-    this.trafficGroup.name = 'Traffic';
+  private buildTraffic(): void {
+    // Stand-ins used only while the models load (or if they fail to)
     const sc = M.scooter();
-    const bikeMat = M.createModelMaterial();
-    this.bikeU = bikeMat.uniforms;
-    const bikeFull = M.merge([
-      sc.body,
-      sc.fork.clone().translate(...M.SCOOTER_FORK),
-      sc.wheel.clone().translate(...M.SCOOTER_FORK),
-      sc.wheel.clone().translate(...M.SCOOTER_REAR),
-    ]);
-    // Far low-poly silhouette for scooters past nearBikeDist (1 draw call!)
-    this.farBikes = new LodInstances(
-      this.trafficGroup,
-      'FarBikes',
-      bikeMat.mat,
-      [{ geo: bikeFull, max: 540, shadow: false }],
-      this.countMotorbikes + 90
-    );
-    this.fallbackBikes = new LodInstances(
-      this.trafficGroup,
-      'FallbackBikes',
-      bikeMat.mat,
-      [{ geo: bikeFull, max: 540, shadow: true }],
-      this.countMotorbikes
-    );
-    this.fallbackBikeRiders = new LodInstances(
-      this.trafficGroup,
-      'FallbackRiders',
-      M.createModelMaterial().mat,
-      [{ geo: M.rider({ hat: 'helmet' }), max: 540, shadow: false }],
-      this.countMotorbikes
-    );
+    const { mat, uniforms } = M.createModelMaterial({ car: true });
+    this.fallbackU = uniforms;
+    const bike = M.merge([sc.body, sc.fork.clone().translate(...M.SCOOTER_FORK), sc.wheel.clone().translate(...M.SCOOTER_FORK), sc.wheel.clone().translate(...M.SCOOTER_REAR)]);
+    const wheel = M.wheel(0.335, 0.225, 10);
+    const car = M.merge([M.carBody(), ...M.CAR_WHEELS.map((w) => wheel.clone().translate(...w))]);
+    const fb = new LodFleet(this.trafficGroup, 'FallbackBikes', mat, [{ geo: bike, max: 300, cap: this.countMotorbikes + 90, shadow: false }]);
+    const fc = new LodFleet(this.trafficGroup, 'FallbackCars', mat, [{ geo: car, max: 400, cap: this.countCars + 20, shadow: false }]);
+    this.bikes = [fb, fb];
+    this.cars = CARS.map(() => fc);
 
-    const carMat = M.createModelMaterial({ car: true });
-    this.carU = carMat.uniforms;
-    const wheelGeo = M.wheel(0.335, 0.225, 10);
-    const carFull = M.merge([M.carBody(), ...M.CAR_WHEELS.map((w) => wheelGeo.clone().translate(...w))]);
-    this.fallbackCars = new LodInstances(
-      this.trafficGroup,
-      'FallbackCars',
-      carMat.mat,
-      [{ geo: carFull, max: 650, shadow: true }],
-      this.countCars
-    );
-    this.fallbackParkedBikes = new LodInstances(
-      this.trafficGroup,
-      'FallbackParkedBikes',
-      bikeMat.mat,
-      [{ geo: bikeFull, max: 140, shadow: false }],
-      quality.level === 'low' ? 24 : 70
-    );
-    this.fallbackParkedCars = new LodInstances(
-      this.trafficGroup,
-      'FallbackParkedCars',
-      carMat.mat,
-      [{ geo: carFull, max: 140, shadow: false }],
-      quality.level === 'low' ? 6 : 20
-    );
-
-    // Distant GPU-animated pedestrians (upgraded anatomical knee-bend + elbow-bend shader!)
-    const wm = M.createModelMaterial({ walk: true });
-    this.walkerU = wm.uniforms;
-    const nw = quality.level === 'low' ? 14 : 44;
-    this.walkers = new THREE.InstancedMesh(M.human({ hat: 'none', pants: 0x2a3140 }).crowd, wm.mat, nw);
-    this.walkers.frustumCulled = false;
-    this.walkers.castShadow = this.walkers.receiveShadow = true;
-    this.walkers.name = 'Pedestrians';
-    this.trafficGroup.add(this.walkers);
-    for (let i = 0; i < nw; i++) this.walkers.setColorAt(i, this.tmpColor.setHex(SHIRTS[i % SHIRTS.length]));
-    this.walkers.count = 0;
-
-    for (let i = 0; i < this.countMotorbikes; i++) {
-      const pathIdx = i < 12 ? i % Math.min(4, this.paths.length) : i % this.paths.length;
-      const path = this.paths[pathIdx];
-      const dir: 1 | -1 = i % 2 === 0 ? 1 : -1;
-      const laneOffset = path.width > 28 ? 5.5 + (i % 3) * 3.0 : Math.min(path.width * 0.28, 3.2);
-      this.traffic.push({
-        pathIdx,
-        dist: Math.random() * path.totalLen,
-        dir,
-        speed: 10 + Math.random() * 8.5,
-        laneOffset,
-        kind: 'motorbike',
-        variant: 0,
-        colorIdx: i % BIKE_COLORS.length,
-        typeIdx: i,
-      });
-    }
-
+    const add = (bike: boolean, variant: number, color: number, speed: number, length: number, typeIdx: number): void => {
+      this.traffic.push({ pathIdx: typeIdx % this.paths.length, dist: 0, dir: 1, speed, laneOffset: 0, bike, variant, color, typeIdx, yaw: NaN, cur: speed, length, ox: 0, oz: 0, x: 1e9, z: 1e9, want: speed });
+    };
+    for (let i = 0; i < this.countMotorbikes; i++) add(true, i % RIDERS.length, (i * 7) % BIKE_COLORS.length, 7.5 + Math.random() * 5.5, 2, i);
     for (let i = 0; i < this.countCars; i++) {
-      const pathIdx = i < 8 ? i % Math.min(4, this.paths.length) : (i * 3) % this.paths.length;
-      const path = this.paths[pathIdx];
-      const dir: 1 | -1 = i % 2 === 0 ? 1 : -1;
-      const laneOffset = path.width > 28 ? 7.2 + (i % 2) * 3.8 : Math.min(path.width * 0.25, 2.8);
-      // Mix: Honda City, Toyota Camry, Honda Civic, Hyundai Tucson, Suzuki Carry
-      const r = i % 10;
-      const variant = r < 3 ? 0 : r < 5 ? 1 : r < 7 ? 2 : r < 9 ? 3 : 4;
-      this.traffic.push({
-        pathIdx,
-        dist: Math.random() * path.totalLen,
-        dir,
-        speed: 12 + Math.random() * 9.5,
-        laneOffset,
-        kind: 'car',
-        variant,
-        colorIdx: i % CAR_COLORS.length,
-        typeIdx: i,
-      });
+      const variant = CAR_MIX[i % CAR_MIX.length];
+      add(false, variant, i + Math.floor(i / 16) * 5, variant === CYCLO ? 2.6 + Math.random() : 8 + Math.random() * 4.5, variant === BUS ? 10.6 : variant === CYCLO ? 2.6 : 4.7, i);
     }
+
+    // Spawn points every ~24 m and road-to-road links, so traffic lives around the viewer and flows through junctions
+    this.paths.forEach((p, i) => {
+      for (let d = 10; d < p.totalLen - 8; d += 24) {
+        const q = this.samplePath(p, d);
+        this.spawnPts.push({ path: i, dist: d, x: q.x, z: q.z });
+      }
+    });
+    const ends = this.paths.flatMap((p, i) => {
+      const n = p.points.length;
+      const mk = (at: number, to: number, dir: 1 | -1) => {
+        const [x, z] = p.points[at], dx = p.points[to][0] - x, dz = p.points[to][1] - z, l = Math.hypot(dx, dz) || 1;
+        return { path: i, dir, x, z, dx: dx / l, dz: dz / l };
+      };
+      return p.oneway ? [mk(0, 1, 1)] : [mk(0, 1, 1), mk(n - 1, n - 2, -1)];
+    });
+    this.paths.forEach((p, i) => {
+      const n = p.points.length;
+      for (const dir of [1, -1] as const) {
+        const [x, z] = p.points[dir === 1 ? n - 1 : 0], [px, pz] = p.points[dir === 1 ? n - 2 : 1], l = Math.hypot(x - px, z - pz) || 1;
+        this.links[i * 2 + (dir === 1 ? 0 : 1)] = ends
+          .filter((e) => e.path !== i && Math.hypot(e.x - x, e.z - z) < 16 && (e.dx * (x - px) + e.dz * (z - pz)) / l > -0.4)
+          .map((e) => ({ path: e.path, dir: e.dir }));
+      }
+    });
+  }
+
+  /** Lateral position on the carriageway: cars keep the inner lanes, scooters and cyclos the kerb side */
+  private laneFor(a: TrafficAgent): number {
+    const p = this.paths[a.pathIdx], half = p.width / 2, u = Math.random();
+    if (p.width > 28 && !p.oneway) return a.variant === CYCLO && !a.bike ? 13.5 : a.bike ? 5.5 + u * 6.5 : u < 0.5 ? 7.2 : 11;
+    const kerb = half - (p.width >= 11 ? 2.7 : 1.1);
+    if (!a.bike && a.variant === CYCLO) return kerb;
+    if (p.oneway) return a.bike ? THREE.MathUtils.lerp(-half * 0.2, kerb, u) : THREE.MathUtils.lerp(-half + 1.7, half * 0.15, u < 0.5 ? 0 : 1);
+    return a.bike ? THREE.MathUtils.lerp(half * 0.32, kerb, u) : Math.min(half * 0.42, 3.4);
+  }
+
+  /** Moves vehicles that fell out of range to roads near the viewer (never into plain sight unless the viewer itself jumped) */
+  private repopulate(): void {
+    const v = this.viewer;
+    const R = THREE.MathUtils.clamp(300 + v.y * 1.2, 330, 800);
+    const moved = Math.hypot(v.x - this.lastSpawn.x, v.z - this.lastSpawn.z);
+    const jumped = moved > 160;
+    if (moved > 45 || Math.abs(R - this.spawnR) > 80) {
+      this.lastSpawn.copy(v);
+      this.spawnR = R;
+      this.nearPts = this.spawnPts.filter((p) => Math.abs(p.x - v.x) < R && Math.abs(p.z - v.z) < R);
+    }
+    if (!this.nearPts.length) return;
+    let budget = jumped ? 1e9 : 6;
+    for (const a of this.traffic) {
+      if (budget <= 0) break;
+      if (!jumped && Math.hypot(a.x - v.x, a.z - v.z) < this.spawnR * 1.45) continue;
+      budget--;
+      for (let t = 0; t < 8; t++) {
+        const p = this.nearPts[Math.floor(Math.random() * this.nearPts.length)];
+        const d = Math.hypot(p.x - v.x, p.z - v.z);
+        if (jumped ? Math.random() > 1.15 - d / this.spawnR : d < this.spawnR * 0.6 && this.isVisible(p.x, 6, p.z, d + 45, 8)) continue;
+        const dir: 1 | -1 = this.paths[p.path].oneway || Math.random() < 0.5 ? 1 : -1;
+        const dist = p.dist + Math.random() * 12;
+        a.pathIdx = p.path;
+        const lane = this.laneFor(a);
+        if (this.traffic.some((o) => o !== a && o.pathIdx === p.path && o.dir === dir && Math.abs(o.dist - dist) < (o.length + a.length) / 2 + 2 && Math.abs(o.laneOffset - lane) < 1.5)) continue;
+        Object.assign(a, { dist, dir, laneOffset: lane, yaw: NaN, cur: a.speed, ox: 0, oz: 0, x: p.x, z: p.z });
+        break;
+      }
+    }
+  }
+
+  /** Follow the vehicle ahead instead of driving through it (each agent looks up every 6th frame) */
+  private target(a: TrafficAgent): number {
+    let want = a.speed;
+    for (const o of this.traffic) {
+      if (o === a || o.pathIdx !== a.pathIdx || o.dir !== a.dir) continue;
+      const ds = (o.dist - a.dist) * a.dir;
+      if (ds <= 0 || ds > 35 || Math.abs(o.laneOffset - a.laneOffset) > (o.bike && a.bike ? 0.75 : 1.6)) continue;
+      want = Math.min(want, o.cur + (ds - (o.length + a.length) / 2 - 1.6) * 0.7);
+    }
+    return Math.max(0, want);
   }
 
   private buildStreetLife(roads?: RoadsData): void {
@@ -583,6 +459,7 @@ export class AmbientLife {
                   z: sz,
                   yaw: Math.atan2(-tx * -sd, -tz * -sd),
                   car: true,
+                  y: this.roadHeight(ax + tx * s, az + tz * s, nx, nz, half, o, ROAD_LIFT[r.cls] ?? 0.3),
                   variant: Math.floor(rnd() * 5),
                   tint: rnd(),
                 });
@@ -611,585 +488,120 @@ export class AmbientLife {
   }
 
   // ---------------------------------------------------------------------------
-  // Async Real GLB Asset Loading
+  // Loading
   // ---------------------------------------------------------------------------
 
-  private async buildFleet(
-    key: keyof typeof MODEL_MANIFEST,
-    cap: number,
-    options: { castShadow: boolean; tintBody: boolean }
-  ): Promise<InstancedFleet | null> {
-    const entry = MODEL_MANIFEST[key] as {
-      url: string;
-      rotateY: number;
-      targetLength?: number;
-      paintMaterials?: string[];
-      clearcoatMaterials?: string[];
-      emissiveMaterials?: string[];
-    };
-    const repaint: Record<string, THREE.ColorRepresentation> = {};
-    if (options.tintBody && entry.paintMaterials?.length) {
-      for (const pn of entry.paintMaterials) repaint[pn] = '#ffffff';
-    }
-    const inst = await instantiateModel(entry.url, {
-      rotateY: entry.rotateY,
-      targetLength: entry.targetLength,
-      groundY: 0,
-      repaintMaterials: Object.keys(repaint).length ? repaint : undefined,
-      clearcoatMaterials: entry.clearcoatMaterials,
-      emissiveMaterials: entry.emissiveMaterials,
-    });
-    if (this.disposed) return null;
-
-    // Hide parked vespa centre stand so moving/parked scooters sit cleanly on tires
-    if (key === 'vespa') {
-      inst.group.traverse((obj) => {
-        if (obj.name.includes('centre-stand') || obj.name.includes('stand-shoe')) obj.visible = false;
-      });
-    }
-    // Strip floating detached Turkish license plate ('34 YN 01') exported outside Suzuki Carry chassis
-    if (key === 'suzukiCarry') {
-      const box = new THREE.Box3();
-      const ctr = new THREE.Vector3();
-      const sz = new THREE.Vector3();
-      inst.group.traverse((obj) => {
-        const mesh = obj as THREE.Mesh;
-        if (!mesh.isMesh) return;
-        box.setFromObject(mesh, true);
-        if (box.isEmpty()) return;
-        box.getCenter(ctr);
-        box.getSize(sz);
-        if ((mesh.material as THREE.Material)?.name === 'Zemin' || (Math.hypot(ctr.x, ctr.z) > 1.8 && sz.y < 0.5)) {
-          mesh.visible = false;
-        }
-      });
-    }
-
-    const paintSet = new Set(options.tintBody ? entry.paintMaterials ?? [] : []);
-    const extracted = extractFloatInstancedMeshes(inst.group);
-    const buckets: InstancedFleetBucket[] = [];
-
-    for (const { geometry, material } of extracted) {
-      const std = material as THREE.MeshStandardMaterial;
-      const isPaint = paintSet.has(std.name);
-      const im = new THREE.InstancedMesh(geometry, std, cap);
-      im.frustumCulled = false;
-      im.castShadow = options.castShadow;
-      im.receiveShadow = true;
-      im.count = 0;
-      im.visible = false;
-      im.name = `${String(key)}_${std.name || 'part'}`;
-      if (isPaint) {
-        im.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(cap * 3).fill(1), 3);
-      }
-      this.trafficGroup.add(im);
-      buckets.push({ mesh: im, isPaint });
-    }
-
-    return {
-      buckets,
-      emissiveMats: inst.emissiveMats,
-      cap,
-      count: 0,
-    };
-  }
-
-  private async loadTrafficGLBs(): Promise<void> {
-    // Load near detailed cars, far Kenney cars, Vespa, and baked Driving_Loop rider in parallel
-    const carPromises = CAR_FLEET_KEYS.map((k) =>
-      this.buildFleet(k, 40, { castShadow: true, tintBody: true }).catch(() => null)
-    );
-    const farCarPromises = FAR_CAR_KEYS.map((k) =>
-      this.buildFleet(k, this.countCars + 20, { castShadow: false, tintBody: false }).catch(() => null)
-    );
-    const vespaPromise = this.buildFleet('vespa', this.countMotorbikes + 90, { castShadow: true, tintBody: true }).catch(() => null);
-    const riderPromise = this.buildBakedRiderMeshes().catch(() => null);
-
-    const [cars, farCars, vespa, riders] = await Promise.all([
-      Promise.all(carPromises),
-      Promise.all(farCarPromises),
-      vespaPromise,
-      riderPromise,
+  /** Near detail, simplified, and the same simplified mesh without shadows beyond `mid` */
+  private fleet(name: string, mat: THREE.Material, geos: THREE.BufferGeometry[], o: { near: number; mid: number; far: number; caps: [number, number]; parent?: THREE.Object3D }): LodFleet {
+    return new LodFleet(o.parent ?? this.trafficGroup, name, mat, [
+      { geo: geos[0], max: o.near, cap: o.caps[0], shadow: true },
+      { geo: geos[1], max: o.mid, cap: o.caps[1], shadow: true },
+      { geo: geos[1], max: o.far, cap: o.caps[1], shadow: false },
     ]);
-    if (this.disposed) return;
-
-    this.carFleets = cars;
-    this.trafficGlbsReady = cars.some(Boolean);
-    if (this.trafficGlbsReady) {
-      this.fallbackCars.meshes.forEach((m) => (m.visible = false));
-      this.fallbackParkedCars.meshes.forEach((m) => (m.visible = false));
-    }
-
-    this.farCarFleets = farCars;
-    this.farCarsReady = farCars.some(Boolean);
-
-    if (vespa) {
-      this.vespaFleet = vespa;
-      this.vespaReady = true;
-      this.fallbackBikes.meshes.forEach((m) => (m.visible = false));
-      this.fallbackParkedBikes.meshes.forEach((m) => (m.visible = false));
-    }
-
-    if (riders && riders.length) {
-      this.riderMeshes = riders;
-      this.fallbackBikeRiders.meshes.forEach((m) => (m.visible = false));
-    }
   }
 
-  /**
-   * Bakes the real Quaternius `walker_animated.glb` `Driving_Loop` skeletal pose once into
-   * 3 lightweight InstancedMeshes (jacket body tinted per instance, dark jeans/joints, glossy half-helmet).
-   */
-  private async buildBakedRiderMeshes(): Promise<THREE.InstancedMesh[]> {
-    const inst = await instantiateModel(MODEL_MANIFEST.walkerAnimated.url, {
-      rotateY: Math.PI,
-      targetHeight: 1.68,
-      groundY: 0,
-      skinned: true,
-    });
-    const mixer = new THREE.AnimationMixer(inst.group);
-    const clip = inst.animations.find((c) => c.name === 'Driving_Loop') ?? inst.animations.find((c) => c.name === 'Sitting_Idle_Loop');
-    if (clip) {
-      mixer.clipAction(clip).play();
-      mixer.update(0.15);
-    }
-    inst.group.position.set(0, 0.18, 0.02);
-    inst.group.rotation.x = -0.08;
-    inst.group.updateMatrixWorld(true);
-
-    const out: THREE.InstancedMesh[] = [];
-    const cap = this.countMotorbikes;
-    const v = new THREE.Vector3();
-    const nrm = new THREE.Vector3();
-
-    inst.group.traverse((obj) => {
-      const sk = obj as THREE.SkinnedMesh;
-      if (!sk.isSkinnedMesh) return;
-      sk.skeleton.update();
-      const src = sk.geometry.index ? sk.geometry.toNonIndexed() : sk.geometry.clone();
-      const count = src.attributes.position.count;
-      const posArr = new Float32Array(count * 3);
-      const nrmArr = new Float32Array(count * 3);
-      // Sample posed positions via Three.js built-in SkinnedMesh.applyBoneTransform
-      const posAttr = src.attributes.position as THREE.BufferAttribute;
-      const nrmAttr = src.attributes.normal as THREE.BufferAttribute | undefined;
-      const skinIdx = src.attributes.skinIndex as THREE.BufferAttribute | undefined;
-      const skinWt = src.attributes.skinWeight as THREE.BufferAttribute | undefined;
-      const tmpSk = new THREE.SkinnedMesh(src, sk.material);
-      tmpSk.bind(sk.skeleton, sk.bindMatrix);
-      tmpSk.matrixWorld.copy(sk.matrixWorld);
-      const normalMat = new THREE.Matrix3().getNormalMatrix(sk.matrixWorld);
-      for (let i = 0; i < count; i++) {
-        v.fromBufferAttribute(posAttr, i);
-        if (skinIdx && skinWt) tmpSk.applyBoneTransform(i, v);
-        v.applyMatrix4(sk.matrixWorld);
-        posArr[i * 3] = v.x;
-        posArr[i * 3 + 1] = v.y;
-        posArr[i * 3 + 2] = v.z;
-        if (nrmAttr) {
-          nrm.fromBufferAttribute(nrmAttr, i).applyMatrix3(normalMat).normalize();
-          nrmArr[i * 3] = nrm.x;
-          nrmArr[i * 3 + 1] = nrm.y;
-          nrmArr[i * 3 + 2] = nrm.z;
-        }
-      }
-      const baked = new THREE.BufferGeometry();
-      baked.setAttribute('position', new THREE.BufferAttribute(posArr, 3));
-      if (nrmAttr) baked.setAttribute('normal', new THREE.BufferAttribute(nrmArr, 3));
-      else baked.computeVertexNormals();
-      baked.computeBoundingSphere();
-
-      const origMat = Array.isArray(sk.material) ? sk.material[0] : sk.material;
-      const isMain = (origMat.name || '') === 'M_Main';
-      const mat = new THREE.MeshStandardMaterial({
-        color: isMain ? 0xffffff : 0x1e242b,
-        roughness: isMain ? 0.72 : 0.78,
-        metalness: 0.0,
-      });
-      const im = new THREE.InstancedMesh(baked, mat, cap);
-      im.frustumCulled = false;
-      im.castShadow = true;
-      im.receiveShadow = true;
-      im.count = 0;
-      im.visible = false;
-      if (isMain) {
-        im.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(cap * 3).fill(1), 3);
-      }
-      im.name = `BakedRider_${origMat.name || 'part'}`;
-      this.trafficGroup.add(im);
-      out.push(im);
-    });
-
-    // Add single glossy half-helmet instanced mesh sitting on posed head bone!
-    const headBone = inst.group.getObjectByName('Head');
-    if (headBone) {
-      const hp = new THREE.Vector3();
-      headBone.getWorldPosition(hp);
-      const hGeo = new THREE.SphereGeometry(0.132, 16, 10, 0, Math.PI * 2, 0, Math.PI * 0.58);
-      hGeo.scale(0.95, 1.02, 1.1);
-      hGeo.translate(hp.x, hp.y + 0.125, hp.z - 0.008);
-      const hMat = new THREE.MeshPhysicalMaterial({
-        color: 0xffffff,
-        roughness: 0.22,
-        clearcoat: 1.0,
-        clearcoatRoughness: 0.08,
-      });
-      const hIm = new THREE.InstancedMesh(hGeo, hMat, cap);
-      hIm.frustumCulled = false;
-      hIm.castShadow = true;
-      hIm.count = 0;
-      hIm.visible = false;
-      hIm.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(cap * 3).fill(1), 3);
-      hIm.name = 'BakedRider_Helmet';
-      this.trafficGroup.add(hIm);
-      out.push(hIm);
-    }
-
-    return out;
-  }
-
-  /**
-   * Re-tones boat vertex colors cleanly into authentic Da Nang wooden fishing boat palettes
-   * while keeping shaded wood/deck/cabin luminance contrast crisp.
-   */
-  private retoneFishingBoatVertices(group: THREE.Object3D, hullHex: number, trimHex: number): void {
-    const hullCol = new THREE.Color(hullHex);
-    const trimCol = new THREE.Color(trimHex);
-    const creamCol = new THREE.Color(0xefeadd);
-    group.traverse((obj) => {
-      const mesh = obj as THREE.Mesh;
-      if (!mesh.isMesh) return;
-      const geo = mesh.geometry.clone();
-      mesh.geometry = geo;
-      const pos = geo.attributes.position as THREE.BufferAttribute;
-      const col = geo.attributes.color as THREE.BufferAttribute | undefined;
-      if (!col) return;
-      const arr = new Float32Array(col.count * 3);
-      const c = new THREE.Color();
-      for (let i = 0; i < col.count; i++) {
-        const y = pos.getY(i);
-        const r = col.getX(i), g = col.getY(i), b = col.getZ(i);
-        const lum = Math.max(0.28, Math.min(1.0, (r * 0.3 + g * 0.59 + b * 0.11) * 1.65));
-        if (y < 0.0) {
-          c.copy(hullCol).multiplyScalar(lum * 1.15);
-        } else if (r > g * 1.35 && r > b * 1.35) {
-          c.copy(trimCol).multiplyScalar(lum * 1.1);
-        } else if (lum > 0.62) {
-          c.copy(creamCol).multiplyScalar(lum);
-        } else {
-          c.copy(hullCol).lerp(creamCol, 0.35).multiplyScalar(lum * 1.12);
-        }
-        arr[i * 3] = Math.min(1, c.r);
-        arr[i * 3 + 1] = Math.min(1, c.g);
-        arr[i * 3 + 2] = Math.min(1, c.b);
-      }
-      geo.setAttribute('color', new THREE.BufferAttribute(arr, 3));
-      const std = mesh.material as THREE.MeshStandardMaterial;
-      std.color.setHex(0xffffff);
-      std.roughness = 0.58;
-      std.metalness = 0.05;
-      std.vertexColors = true;
-    });
-  }
-
-  private async loadBoatsGLB(): Promise<void> {
-    const [, zSouth] = latLonToWorld(16.0518, 108.2278);
-    const [, zNorth] = latLonToWorld(16.087, 108.2255);
-    const riverX = -50;
-    const neonColors = [0xff2e63, 0x08d9d6, 0xffc837, 0xa855f7, 0x10b981];
-    const [seaX, seaMidZ] = latLonToWorld(16.063, 108.258);
-    const fishPalettes: [number, number][] = [
-      [0x195c98, 0xc82d2d],
-      [0x1b7768, 0xd4382c],
-      [0x24568a, 0xd99b26],
-      [0x1f6e8c, 0xc93131],
-      [0x1c6958, 0xe0a82e],
-      [0x2a5482, 0xc93a2b],
+  private async loadTraffic(): Promise<void> {
+    const mat = this.fleetMat.mat;
+    const lods = async (url: string): Promise<THREE.BufferGeometry[]> => {
+      const p = await loadFleetParts(url);
+      return [p.get('LOD0')!, p.get('LOD1')!];
+    };
+    const near = this.nearDist, mid = this.low ? 50 : 85;
+    const swap = (list: LodFleet[], i: number, f: LodFleet): void => {
+      const old = list[i];
+      list[i] = f;
+      if (!list.includes(old)) old.dispose();
+    };
+    const bikeCaps: [number, number] = [this.low ? 24 : 60, this.countMotorbikes + 90];
+    const jobs: Promise<void>[] = [
+      ...[V + 'scooter_lod.glb', V + 'dream.glb'].map(async (u, i) => {
+        const g = await lods(u);
+        if (!this.disposed) swap(this.bikes, i, this.fleet(i ? 'Dream' : 'Scooter', mat, g, { near, mid, far: 480, caps: bikeCaps }));
+      }),
+      ...CARS.map(async (k, i) => {
+        const g = k === 'bus' ? buildBus() : k === 'cyclo' ? buildCyclo() : await lods(`${V}${k}.glb`);
+        if (this.disposed) return;
+        if (k === 'city') g.forEach((q, l) => (g[l] = addAlloys(q, 0.3, l === 0)));
+        const p = g[0].attributes.position, top = new THREE.Vector3(0, 0, 0.05);
+        for (let n = 0; n < p.count; n++) if (Math.abs(p.getX(n)) < 0.25 && Math.abs(p.getZ(n) - 0.05) < 0.4) top.y = Math.max(top.y, p.getY(n));
+        this.signPos[i] = top.setY(top.y - 0.012);
+        swap(this.cars, i, this.fleet(`Car_${k}`, mat, g, { near: near * 1.2, mid: mid * 1.1, far: 620, caps: [16, 40] }));
+      }),
+      ...RIDERS.map(async (r, i) => {
+        const b = await bakeSeated(r.who, r.dream ? DREAM_POSE : SCOOTER_POSE, 'helmet', r.who[0] === 'm' ? 'm_idle' : 'f_idle');
+        if (!this.disposed) this.riders[i] = this.fleet(`Rider_${r.who}`, b.mat, b.geos, { near, mid, far: 480, caps: [this.low ? 10 : 26, this.countMotorbikes] });
+      }),
+      bakeSeated('f_top', PILLION_POSE, 'helmet', 'f_idle').then((b) => {
+        if (!this.disposed) this.pillion = this.fleet('Pillion', b.mat, b.geos, { near, mid, far: 480, caps: [this.low ? 8 : 20, this.countMotorbikes] });
+      }),
+      ...(
+        [
+          ['m_tee', { ...CYCLO_SEAT, kneeOut: 0.15, grip: true } as unknown as SeatPose, 'nonla', 'm_idle'],
+          ['f_top', { hip: [0.7, -0.24], lean: -0.12, hand: [0.12, 0.78, -0.56], foot: [0.1, 0.38, -0.92] } as SeatPose, 'nonla', 'f_idle'],
+        ] as [PersonName, SeatPose, Headwear, string][]
+      ).map(async ([who, pose, hat, clip], i) => {
+        const b = await bakeSeated(who, pose, hat, clip);
+        if (!this.disposed) this.cycloCrew[i] = this.fleet(`Cyclo_${who}`, b.mat, b.geos, { near: near * 1.2, mid: mid * 1.1, far: 620, caps: [8, 12] });
+      }),
     ];
+    this.signs = new LodFleet(this.trafficGroup, 'TaxiSigns', mat, [{ geo: buildTaxiSign(), max: 260, cap: 60, shadow: false }]);
+    await Promise.allSettled(jobs);
+  }
 
-    const cruiseTasks = Array.from({ length: 10 }, (_, i) => {
-      const useShip = i % 5 !== 2 && i % 5 !== 4; // 6 large cruise ships + 4 sleek fast ferries
-      const key = useShip ? 'cruiseShip' : 'fastFerry';
-      const entry = MODEL_MANIFEST[key];
-      const len = useShip ? 29.0 + (i % 3) * 2.2 : 16.5 + (i % 2) * 1.8;
-      return instantiateModel(entry.url, {
-        rotateY: entry.rotateY,
-        targetLength: len,
-        groundY: useShip ? -0.9 : -0.75,
-      }).then((inst) => ({ i, useShip, inst }));
-    });
-
-    const fishTasks = Array.from({ length: 6 }, (_, i) =>
-      instantiateModel(MODEL_MANIFEST.fishingBoat.url, {
-        rotateY: MODEL_MANIFEST.fishingBoat.rotateY,
-        targetLength: 13.8 + (i % 2) * 2.0,
-        groundY: -0.82,
-      }).then((inst) => ({ i, inst }))
+  private async loadBoats(): Promise<void> {
+    const mat = this.boatMat.mat, parent = this.boatsGroup;
+    const [d0, d1, d2, fish] = await Promise.all([buildDragonCruise(0), buildDragonCruise(1), buildDragonCruise(2), buildFishingBoat()]);
+    if (this.disposed) return;
+    const near = this.low ? 70 : 130;
+    this.boatFleets = [d0, d1, d2].map((g, i) => this.fleet(`Cruise_${i}`, mat, g, { near, mid: 260, far: 2600, caps: [4, 4], parent }));
+    this.boatFleets.push(
+      this.fleet('Fishing', mat, fish, { near: near * 0.7, mid: 160, far: 2200, caps: [8, 12], parent }),
+      this.fleet('Basket', mat, buildBasketBoat(), { near: 45, mid: 90, far: 500, caps: [8, 8], parent })
     );
+  }
 
-    const [cruises, fishers] = await Promise.all([
-      Promise.allSettled(cruiseTasks),
-      Promise.allSettled(fishTasks),
-    ]);
-    if (this.disposed) return;
-
-    // 10 Han River Cruise Boats & Express Ferries
-    for (const res of cruises) {
-      if (res.status !== 'fulfilled') continue;
-      const { i, useShip, inst } = res.value;
-      const bg = new THREE.Group();
-      const neon = neonColors[i % neonColors.length];
-
-      // Widen cruise ships slightly so ocean-liner mesh reads as lush Han River multi-deck dinner boat
-      if (useShip) {
-        inst.group.scale.set(1.42, 0.85, 1.0);
-        inst.size.x *= 1.42;
-        inst.size.y *= 0.85;
+  private async loadCrowd(): Promise<void> {
+    // one type at a time: pose baking runs on the CPU, so leave frames in between
+    for (const c of CROWD) {
+      try {
+        const t = await CrowdType.load(c.who, c.hat, c.pants, this.trafficGroup, this.low ? [3, 12] : [8, 24], true);
+        if (this.disposed) return t.dispose();
+        this.crowd.push(t);
+      } catch {
+        // a missing avatar only thins the crowd
       }
-
-      // Crisp clean marine finish (preserve vertex colors!)
-      inst.group.traverse((obj) => {
-        const mesh = obj as THREE.Mesh;
-        if (!mesh.isMesh) return;
-        const std = mesh.material as THREE.MeshStandardMaterial;
-        std.color.setHex(0xffffff);
-        std.roughness = 0.42;
-        std.metalness = 0.14;
-      });
-      bg.add(inst.group);
-
-      const trimMat = new THREE.MeshStandardMaterial({
-        color: neon,
-        emissive: neon,
-        emissiveIntensity: 0.55,
-        roughness: 0.2,
-      });
-      const cabinMat = new THREE.MeshStandardMaterial({
-        color: 0xffe4aa,
-        emissive: 0xffaa33,
-        emissiveIntensity: 0.4,
-        roughness: 0.25,
-      });
-
-      // Glowing Da Nang night neon LED ribbons along lower & upper decks (snug to hull flanks!)
-      const deckW = inst.size.x * 0.505;
-      const len = inst.size.z * 0.72;
-      for (const s of [-1, 1]) {
-        const stripLo = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.2, len), trimMat);
-        stripLo.position.set(s * deckW, useShip ? 1.55 : 0.85, 0.2);
-        bg.add(stripLo);
-
-        const stripHi = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.18, len * 0.76), trimMat);
-        stripHi.position.set(s * (deckW * 0.88), useShip ? 3.5 : 2.05, 0.3);
-        bg.add(stripHi);
-
-        const winBand = new THREE.Mesh(new THREE.BoxGeometry(0.12, useShip ? 0.65 : 0.42, len * 0.68), cabinMat);
-        winBand.position.set(s * (deckW * 0.92), useShip ? 2.55 : 1.45, 0.0);
-        bg.add(winBand);
-      }
-
-      // Stern Vietnamese red-star flag fluttering astern
-      const flag = M.createVietnamFlagMesh(useShip ? 2.1 : 1.5, useShip ? 1.38 : 1.0, useShip ? 3.4 : 2.5);
-      flag.group.position.set(0, useShip ? 1.8 : 1.0, inst.size.z * 0.45);
-      bg.add(flag.group);
-
-      const laneOffset = (i % 2 === 0 ? -1 : 1) * (28 + (i % 3) * 16);
-      this.boatsGroup.add(bg);
-      this.boats.push({
-        group: bg,
-        xCenter: riverX + laneOffset,
-        zStart: zSouth,
-        zEnd: zNorth,
-        t: i / 10,
-        dir: i % 2 === 0 ? 1 : -1,
-        speed: 0.008 + Math.random() * 0.005,
-        phase: i * 1.4,
-        isCruise: true,
-        cabinMats: [cabinMat],
-        trimMats: [trimMat],
-        flagCloth: flag.cloth,
-      });
-    }
-
-    // 6 Traditional Colorful Da Nang Coastal Fishing Vessels
-    for (const res of fishers) {
-      if (res.status !== 'fulfilled') continue;
-      const { i, inst } = res.value;
-      const fg = new THREE.Group();
-      const [hullHex, trimHex] = fishPalettes[i % fishPalettes.length];
-      this.retoneFishingBoatVertices(inst.group, hullHex, trimHex);
-      fg.add(inst.group);
-
-      // Warm wheelhouse cabin lantern glow at night
-      const lampMat = new THREE.MeshStandardMaterial({
-        color: 0xffe8b0,
-        emissive: 0xffb347,
-        emissiveIntensity: 0.3,
-        roughness: 0.3,
-      });
-      const lamp = new THREE.Mesh(new THREE.SphereGeometry(0.24, 10, 8), lampMat);
-      lamp.position.set(0, inst.size.y * 0.56, inst.size.z * 0.14);
-      fg.add(lamp);
-
-      // Stern Vietnamese red-star flag
-      const flag = M.createVietnamFlagMesh(1.65, 1.08, 2.8);
-      flag.group.position.set(0, 1.0, inst.size.z * 0.44);
-      fg.add(flag.group);
-
-      const bx = seaX + i * 165;
-      const zRange = 1400;
-      this.boatsGroup.add(fg);
-      this.boats.push({
-        group: fg,
-        xCenter: bx,
-        zStart: seaMidZ + zRange,
-        zEnd: seaMidZ - zRange,
-        t: (i * 0.17) % 1,
-        dir: i % 2 === 0 ? 1 : -1,
-        speed: 0.005 + Math.random() * 0.004,
-        phase: i * 2.1,
-        isCruise: false,
-        cabinMats: [lampMat],
-        trimMats: [],
-        flagCloth: flag.cloth,
-      });
+      await new Promise((r) => setTimeout(r, 30));
     }
   }
 
-  /** Adds 5 traditional Vietnamese round bamboo basket boats (thuyền thúng) bobbing near My Khe Beach. */
-  private buildBasketBoats(): void {
-    const coords: [number, number][] = [
-      [16.0604, 108.2496],
-      [16.0616, 108.2504],
-      [16.0632, 108.2499],
-      [16.0585, 108.2502],
-      [16.0660, 108.2494],
-    ];
-    coords.forEach(([lat, lon], i) => {
+  private buildBoats(): void {
+    const [seaX, seaZ] = latLonToWorld(16.063, 108.258);
+    const neon = [0xff2e63, 0x08d9d6, 0xffc837, 0xa855f7, 0x10b981].map(lin);
+    const add = (b: Partial<BoatAgent> & Pick<BoatAgent, 'fleet' | 'kind' | 'xCenter' | 'zStart' | 'zEnd'>, flag?: [number, number, number, number, number]): void => {
+      const a: BoatAgent = { color: this.white, t: 0.5, dir: 1, speed: 0, phase: this.boats.length * 1.4, scale: 1, yaw: 0, ...b };
+      if (flag) {
+        const f = M.createVietnamFlagMesh(flag[0], flag[1], flag[2]);
+        f.group.visible = false;
+        f.group.userData.at = new THREE.Vector3(0, flag[3], flag[4]);
+        this.boatsGroup.add(f.group);
+        a.flag = f;
+      }
+      this.boats.push(a);
+    };
+    for (let i = 0; i < 10; i++)
+      add(
+        { fleet: i % 3, kind: 'cruise', color: neon[i % neon.length], xCenter: -50 + (i % 2 === 0 ? -1 : 1) * (28 + (i % 3) * 16), zStart: 480, zEnd: -1130, t: ((i * 3) % 10) / 10 + 0.05, dir: i % 2 === 0 ? 1 : -1, speed: 0.0024 + Math.random() * 0.001, scale: 0.94 + (i % 4) * 0.05 },
+        [1.7, 1.15, 2.6, 1.9, 11.4]
+      );
+    for (let i = 0; i < 6; i++)
+      add({ fleet: 3, kind: 'fishing', xCenter: seaX + i * 165, zStart: seaZ + 1400, zEnd: seaZ - 1400, t: (i * 0.17) % 1, dir: i % 2 === 0 ? 1 : -1, speed: 0.0016 + Math.random() * 0.001, phase: i * 2.1, scale: 1.05 + (i % 3) * 0.12 }, [1.3, 0.86, 2.3, 1.3, 5.2]);
+    // boats riding at anchor off My Khe
+    for (let i = 0; i < 4; i++) add({ fleet: 3, kind: 'anchored', xCenter: 2500 + (i % 2) * 38, zStart: 60 + i * 52, zEnd: 60 + i * 52, scale: 0.92 + (i % 2) * 0.14, yaw: 0.9 + (i % 3) * 0.12 });
+    const baskets: [number, number][] = [[16.0604, 108.2496], [16.0616, 108.2504], [16.0632, 108.2499], [16.0585, 108.2502], [16.066, 108.2494]];
+    baskets.forEach(([lat, lon], i) => {
       const [x, z] = latLonToWorld(lat, lon);
-      const b = M.createBasketBoatGroup(1.12 + (i % 2) * 0.18);
-      b.position.set(x, -0.14, z);
-      b.rotation.y = i * 1.1;
-      this.boatsGroup.add(b);
-      this.boats.push({
-        group: b,
-        xCenter: x,
-        zStart: z,
-        zEnd: z,
-        t: 0.5,
-        dir: 1,
-        speed: 0,
-        phase: i * 1.7,
-        isCruise: false,
-        isBasket: true,
-        cabinMats: [],
-        trimMats: [],
-      });
+      add({ fleet: 4, kind: 'basket', xCenter: x, zStart: z, zEnd: z, phase: i * 1.7, scale: 1.05 + (i % 2) * 0.12, yaw: i * 1.1 });
     });
-  }
-
-  /** Loads nearest real animated GLB pedestrians (varied outfits + optional nón lá). */
-  private async loadNearPedestriansGLB(): Promise<void> {
-    const sources: { key: keyof typeof MODEL_MANIFEST; kind: 'ual' | 'modular'; nonLa: boolean }[] = [
-      { key: 'walkerAnimated', kind: 'ual', nonLa: true },
-      { key: 'menBeach', kind: 'modular', nonLa: false },
-      { key: 'menCasual', kind: 'modular', nonLa: false },
-      { key: 'womenCasual', kind: 'modular', nonLa: true },
-    ];
-    const ualOutfits = [
-      { shirt: 0xe6e0d2, collar: 0x1e6b78, shorts: 0x26384d, key: 'ped-1' },
-      { shirt: 0xc24941, collar: 0xe8e2d5, shorts: 0x2c3038, key: 'ped-2' },
-      { shirt: 0x3b6e58, collar: 0xd8d3c4, shorts: 0x453e35, key: 'ped-3' },
-      { shirt: 0x32527b, collar: 0xdedad0, shorts: 0x252b34, key: 'ped-4' },
-    ];
-
-    const tasks = Array.from({ length: this.nearPedCount }, (_, i) => {
-      const src = sources[i % sources.length];
-      const entry = MODEL_MANIFEST[src.key];
-      return instantiateModel(entry.url, {
-        rotateY: Math.PI, // raw Quaternius characters face +Z -> rotate to -Z forward
-        targetHeight: 1.66 + (i % 3) * 0.06,
-        groundY: 0,
-        skinned: true,
-      }).then((inst) => ({ i, src, inst }));
-    });
-
-    const results = await Promise.allSettled(tasks);
-    if (this.disposed) return;
-
-    for (const r of results) {
-      if (r.status !== 'fulfilled') continue;
-      const { i, src, inst } = r.value;
-      inst.group.visible = false;
-      this.nearPedsGroup.add(inst.group);
-
-      // Optional woven Vietnamese nón lá conical straw hat on Head bone (~40% of near crowd).
-      // Divide by Head bone world scale because Quaternius Modular rigs carry CharacterArmature scale=100!
-      if (src.nonLa || i % 5 === 0) {
-        const headBone = inst.group.getObjectByName('Head');
-        if (headBone) {
-          inst.group.updateMatrixWorld(true);
-          const ws = new THREE.Vector3();
-          headBone.getWorldScale(ws);
-          const inv = ws.y > 1e-4 ? 1 / ws.y : 1;
-          const hat = M.createNonLaMesh(0.92);
-          hat.scale.setScalar(inv);
-          hat.position.set(0, 0.14 * inv, 0.005 * inv);
-          headBone.add(hat);
-        }
-      }
-
-      if (src.kind === 'ual') {
-        const pal = ualOutfits[Math.floor(i / sources.length) % ualOutfits.length];
-        styleWalkerMaterial(inst.group, {
-          ...pal,
-          skin: 0xc8926e,
-          shoes: 0xe6e4de,
-          hair: 0x171412,
-        });
-        const mixer = new THREE.AnimationMixer(inst.group);
-        const clip = inst.animations.find((c) => c.name === 'Walk_Loop') ?? inst.animations[0];
-        let walkAction: THREE.AnimationAction | undefined;
-        if (clip) {
-          walkAction = mixer.clipAction(clip);
-          walkAction.play();
-          mixer.update((i * 0.27) % clip.duration);
-        }
-        this.nearPeds.push({
-          group: inst.group,
-          kind: 'ual',
-          mixer,
-          walkAction,
-          phase: i * 1.13,
-        });
-      } else {
-        // Quaternius modular characters (GLTFLoader strips '.' -> UpperArmL, UpperLegL, etc.)
-        const bones: NearPedRig['bones'] = {};
-        const baseQuats = new Map<string, THREE.Quaternion>();
-        inst.group.traverse((obj) => {
-          if (!obj.name) return;
-          if (obj.name === 'Hips') bones.hips = obj;
-          else if (obj.name === 'Torso') bones.torso = obj;
-          else if (obj.name === 'UpperLegL') bones.uLegL = obj;
-          else if (obj.name === 'LowerLegL') bones.lLegL = obj;
-          else if (obj.name === 'UpperLegR') bones.uLegR = obj;
-          else if (obj.name === 'LowerLegR') bones.lLegR = obj;
-          else if (obj.name === 'UpperArmL') bones.uArmL = obj;
-          else if (obj.name === 'LowerArmL') bones.lArmL = obj;
-          else if (obj.name === 'UpperArmR') bones.uArmR = obj;
-          else if (obj.name === 'LowerArmR') bones.lArmR = obj;
-          if (Object.values(bones).includes(obj)) baseQuats.set(obj.name, obj.quaternion.clone());
-        });
-        this.nearPeds.push({
-          group: inst.group,
-          kind: 'modular',
-          bones,
-          basePosY: bones.hips?.position.y ?? 0,
-          baseQuats,
-          phase: i * 1.37,
-        });
-      }
-    }
   }
 
   private buildSeabirds(): void {
@@ -1237,47 +649,47 @@ export class AmbientLife {
   }
 
   // ---------------------------------------------------------------------------
-  // Per-frame Simulation & Instanced Fleet Helpers
+  // Per-frame simulation
   // ---------------------------------------------------------------------------
-
-  private beginFleet(f: InstancedFleet | null): void {
-    if (!f) return;
-    f.count = 0;
-    for (const b of f.buckets) b.mesh.count = 0;
-  }
-
-  private addFleet(f: InstancedFleet | null, matrix: THREE.Matrix4, color: THREE.Color | null): boolean {
-    if (!f || f.count >= f.cap) return false;
-    const idx = f.count++;
-    for (const b of f.buckets) {
-      b.mesh.setMatrixAt(idx, matrix);
-      if (b.isPaint && color) b.mesh.setColorAt(idx, color);
-      b.mesh.count = f.count;
-    }
-    return true;
-  }
-
-  private endFleet(f: InstancedFleet | null): void {
-    if (!f) return;
-    for (const b of f.buckets) {
-      b.mesh.visible = f.count > 0;
-      b.mesh.instanceMatrix.needsUpdate = true;
-      if (b.isPaint && b.mesh.instanceColor) b.mesh.instanceColor.needsUpdate = true;
-    }
-  }
 
   private isVisible(x: number, y: number, z: number, d: number, r = 3.5): boolean {
     if (d <= 45) return true;
-    const s = new THREE.Sphere(new THREE.Vector3(x, y + 1.0, z), r);
-    return this.frustum.intersectsSphere(s);
+    this.sphere.center.set(x, y + 1, z);
+    this.sphere.radius = r;
+    return this.frustum.intersectsSphere(this.sphere);
   }
 
   setViewer(camera: THREE.PerspectiveCamera): void {
     camera.updateMatrixWorld();
     this.viewer.copy(camera.position);
-    this.frustum.setFromProjectionMatrix(
-      this.dummy.matrix.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse)
-    );
+    this.frustum.setFromProjectionMatrix(this.mat4.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse));
+  }
+
+  private *fleets(): Iterable<LodFleet> {
+    yield* new Set([...this.bikes, ...this.cars]);
+    for (const f of [...this.riders, this.pillion, this.signs, ...this.cycloCrew]) if (f) yield f;
+    yield* this.boatFleets;
+  }
+
+  /**
+   * Height of the drawn road ribbon: flat to the kerb, or banked up where the ground rises towards it. getSurfaceHeight()
+   * would return the overlapping pavement of side streets near junctions and leave traffic hovering.
+   */
+  private roadHeight(cx: number, cz: number, nx: number, nz: number, half: number, off: number, lift: number): number {
+    const t = this.world.getTerrainHeight(cx, cz);
+    const mid = Math.max(0.2, t) + lift + (t > 18 ? 0.42 : 0);
+    const edge = Math.max(mid, Math.max(0.2, this.world.getTerrainHeight(cx + nx * half, cz + nz * half)) + lift);
+    return mid + (edge - mid) * Math.min(1, off / half);
+  }
+
+  private addCar(variant: number, colorIdx: number, m: THREE.Matrix4, d: number): void {
+    const [paint, sign] = LIVERY[colorIdx % LIVERY.length];
+    const taxi = sign && variant < 2;
+    // taxi liveries only on saloons; vans and trucks stay plain
+    const color = variant === BUS ? BUS_COLORS[colorIdx % BUS_COLORS.length] : sign && !taxi ? LIVERY[(colorIdx + 1) % LIVERY.length][0] : paint;
+    this.cars[variant].add(m, color, d);
+    if (taxi && this.signs && this.signPos[variant]) this.signs.add(this.mat4.copy(m).multiply(this.dummy2.matrix.makeTranslation(this.signPos[variant])), sign, d);
+    if (variant === CYCLO) this.cycloCrew.forEach((c, i) => c?.add(m, SHIRTS[(colorIdx * 3 + i * 5) % SHIRTS.length], d));
   }
 
   private updateStreetSpots(): void {
@@ -1289,294 +701,185 @@ export class AmbientLife {
         .filter((s) => Math.abs(s.x - v.x) < reach && Math.abs(s.z - v.z) < reach)
         .sort((a, b) => Math.hypot(a.x - v.x, a.z - v.z) - Math.hypot(b.x - v.x, b.z - v.z));
       this.nearWalk = this.walkPaths
-        .map((p, i) => ({
-          i,
-          d: Math.hypot((p.ax + p.bx) / 2 - v.x, (p.az + p.bz) / 2 - v.z),
-          len: p.len,
-        }))
+        .map((p, i) => ({ i, d: Math.hypot((p.ax + p.bx) / 2 - v.x, (p.az + p.bz) / 2 - v.z), len: p.len }))
         .filter((p) => p.d < reach && p.len > 12)
         .sort((a, b) => a.d - b.d)
-        .slice(0, this.walkers.instanceMatrix.count)
+        .slice(0, this.crowdMax)
         .map((p) => p.i);
     }
-
-    // Add parked cars & scooters grounded EXACTLY on RoadSystem/sidewalk surface (NO +0.32/+0.16 hacks!)
     for (const s of this.nearSpots) {
-      const y = this.world.getSurfaceHeight(s.x, s.z);
+      const y = s.y ?? this.world.getSurfaceHeight(s.x, s.z);
       if (y < 0.25 || this.world.getRoofHeight(s.x, s.z) > 0) continue;
       const d = Math.hypot(s.x - v.x, y - v.y, s.z - v.z);
       if (!this.isVisible(s.x, y, s.z, d, 2.5)) continue;
-
       this.dummy.position.set(s.x, y, s.z);
       this.dummy.rotation.set(0, s.yaw, s.car ? 0 : 0.08);
       this.dummy.scale.setScalar(1);
       this.dummy.updateMatrix();
-
-      if (s.car) {
-        const col = this.tmpColor.setHex(CAR_COLORS[Math.floor(s.tint * CAR_COLORS.length)]);
-        if (this.trafficGlbsReady) {
-          const fleet = d < this.nearCarDist
-            ? this.carFleets[s.variant % this.carFleets.length] ?? this.farCarFleets[s.variant % 3]
-            : this.farCarFleets[s.variant % 3] ?? this.carFleets[s.variant % this.carFleets.length];
-          this.addFleet(fleet, this.dummy.matrix, col);
-        } else {
-          this.fallbackParkedCars.add(this.dummy.matrix, col, v, null);
-        }
-      } else {
-        const col = this.tmpColor.setHex(BIKE_COLORS[Math.floor(s.tint * BIKE_COLORS.length)]);
-        if (this.vespaReady && d < this.nearBikeDist) {
-          this.addFleet(this.vespaFleet, this.dummy.matrix, col);
-        } else if (this.vespaReady) {
-          this.farBikes.add(this.dummy.matrix, col, v, null);
-        } else {
-          this.fallbackParkedBikes.add(this.dummy.matrix, col, v, null);
-        }
-      }
+      if (s.car) this.addCar(s.variant, Math.floor(s.tint * LIVERY.length), this.dummy.matrix, d);
+      else this.bikes[s.tint * 10 % 1 < 0.35 ? 1 : 0].add(this.dummy.matrix, BIKE_COLORS[Math.floor(s.tint * BIKE_COLORS.length)], d);
     }
   }
 
-  private updatePedestrians(dt: number, elapsed: number): void {
-    const candidates: { x: number; y: number; z: number; yaw: number; d: number; scale: number; seed: number }[] = [];
-    const cap = this.walkers.instanceMatrix.count + this.nearPeds.length;
-    const per = this.nearWalk.length ? Math.max(1, Math.floor(cap / this.nearWalk.length)) : 0;
-
+  private updatePedestrians(elapsed: number): void {
+    if (!this.crowd.length) return;
+    for (const c of this.crowd) c.begin();
+    const per = this.nearWalk.length ? THREE.MathUtils.clamp(Math.ceil(this.crowdMax / this.nearWalk.length), 1, 4) : 0;
+    let n = 0;
     for (const i of this.nearWalk) {
       const p = this.walkPaths[i];
-      for (let q = 0; q < Math.min(per, 4) && candidates.length < cap; q++) {
-        const dir = (Math.floor(p.seed * 97) + q) % 2 ? 1 : -1;
-        const u = (((p.seed * 7.3 + q * 0.37) * p.len + elapsed * 1.32 * dir) % p.len + p.len) % p.len;
-        const x = p.ax + ((p.bx - p.ax) * u) / p.len;
-        const z = p.az + ((p.bz - p.az) * u) / p.len;
+      const ux = (p.bx - p.ax) / p.len, uz = (p.bz - p.az) / p.len;
+      for (let q = 0; q < per && n < this.crowdMax; q++) {
+        const h = (p.seed * 9301 + q * 0.6180339) % 1, k = Math.floor(h * 4096);
+        const type = this.crowd[k % this.crowd.length], spec = CROWD[k % this.crowd.length];
+        const female = spec.who[0] === 'f';
+        const v = female ? 1.24 : 1.36;
+        const dir = (k >> 3) % 2 ? 1 : -1;
+        const still = (k >> 5) % 5 === 0;
+        const travel = still ? 0 : elapsed * v;
+        const u = (((p.seed * 7.3 + q * 0.37) * p.len + travel * dir) % p.len + p.len) % p.len;
+        // walkers keep to their own line on the pavement
+        const side = (((k >> 7) % 5) - 2) * 0.16;
+        const x = p.ax + ux * u - uz * side, z = p.az + uz * u + ux * side;
         const y = this.world.getSurfaceHeight(x, z);
         if (y < 0.25 || this.world.getRoofHeight(x, z) > 0) continue;
-        const dx = ((p.bx - p.ax) / p.len) * dir;
-        const dz = ((p.bz - p.az) / p.len) * dir;
-        const fade = Math.min(1, u * 1.5, (p.len - u) * 1.5);
-        const scale = Math.max(0.0001, fade * (0.94 + ((p.seed * 31 + q * 0.3) % 1) * 0.1));
         const d = Math.hypot(x - this.viewer.x, y - this.viewer.y, z - this.viewer.z);
-        candidates.push({ x, y, z, yaw: Math.atan2(-dx, -dz), d, scale, seed: p.seed * 17 + q });
-      }
-    }
-
-    candidates.sort((a, b) => a.d - b.d);
-
-    let rigIdx = 0;
-    let instIdx = 0;
-    const instCap = this.walkers.instanceMatrix.count;
-
-    for (const c of candidates) {
-      // Nearest pedestrians within 58m use real cloned GLB rigs!
-      if (rigIdx < this.nearPeds.length && c.d < 58 && c.scale > 0.25) {
-        const rig = this.nearPeds[rigIdx++];
-        rig.group.visible = true;
-        rig.group.position.set(c.x, c.y, c.z);
-        rig.group.rotation.set(0, c.yaw, 0);
-        rig.group.scale.setScalar(c.scale);
-        if (rig.kind === 'ual') {
-          rig.mixer?.update(dt);
-        } else if (rig.bones && rig.baseQuats) {
-          const ph = elapsed * 5.6 + rig.phase;
-          const b = rig.bones;
-          const bq = rig.baseQuats;
-          const setRot = (obj: THREE.Object3D | undefined, axis: THREE.Vector3, ang: number) => {
-            if (!obj) return;
-            const base = bq.get(obj.name);
-            if (!base) return;
-            this.tmpQuat.setFromAxisAngle(axis, ang);
-            obj.quaternion.copy(base).multiply(this.tmpQuat);
-          };
-          const sL = Math.sin(ph);
-          const sR = Math.sin(ph + Math.PI);
-          // Legs: hip swing + backward knee bend during forward swing
-          setRot(b.uLegL, this.xAxis, sL * 0.42);
-          setRot(b.lLegL, this.xAxis, -(0.06 + Math.pow(Math.max(0, Math.cos(ph)), 1.2) * 0.72));
-          setRot(b.uLegR, this.xAxis, sR * 0.42);
-          setRot(b.lLegR, this.xAxis, -(0.06 + Math.pow(Math.max(0, Math.cos(ph + Math.PI)), 1.2) * 0.72));
-          // Arms: drop down from T-pose around local X axis (-X -> relaxed down along sides!) + opposite swing around Z
-          if (b.uArmL && bq.get('UpperArmL')) {
-            b.uArmL.quaternion.copy(bq.get('UpperArmL')!);
-            b.uArmL.rotateOnAxis(this.xAxis, -1.28);
-            b.uArmL.rotateOnAxis(this.zAxis, sR * 0.32);
-          }
-          if (b.uArmR && bq.get('UpperArmR')) {
-            b.uArmR.quaternion.copy(bq.get('UpperArmR')!);
-            b.uArmR.rotateOnAxis(this.xAxis, -1.28);
-            b.uArmR.rotateOnAxis(this.zAxis, -sL * 0.32);
-          }
-          setRot(b.lArmL, this.xAxis, 0.22 + Math.max(0, sR) * 0.2);
-          setRot(b.lArmR, this.xAxis, 0.22 + Math.max(0, sL) * 0.2);
-          setRot(b.torso, this.yAxis, sL * 0.06);
-          if (b.hips && rig.basePosY !== undefined) {
-            b.hips.position.y = rig.basePosY + Math.abs(Math.sin(ph)) * 0.025;
-          }
-        }
-      } else if (instIdx < instCap) {
-        this.dummy.position.set(c.x, c.y, c.z);
-        this.dummy.rotation.set(0, c.yaw, 0);
-        this.dummy.scale.setScalar(c.scale);
+        if (d > 170 || !this.isVisible(x, y, z, d, 1.4)) continue;
+        const fade = still ? 1 : Math.min(1, u * 1.5, (p.len - u) * 1.5);
+        this.dummy.position.set(x, y, z);
+        this.dummy.rotation.set(0, still ? h * 40 : Math.atan2(-ux * dir, -uz * dir), 0);
+        this.dummy.scale.setScalar(Math.max(0.0001, fade * (0.92 + ((k >> 4) % 10) * 0.008)));
         this.dummy.updateMatrix();
-        this.walkers.setMatrixAt(instIdx++, this.dummy.matrix);
+        const clip = still ? 1 + ((k >> 9) % 2) : 0;
+        const c = type.clips[Math.min(clip, type.clips.length - 1)];
+        const phase = h * 13 + (still ? elapsed / c.dur : travel / ((female ? 1.29 : 1.41) * c.dur));
+        const shirts = spec.who === 'f_aodai' ? AO_DAI : SHIRTS;
+        if (type.add(d < this.crowdNear ? 0 : 1, this.dummy.matrix, shirts[k % shirts.length], clip, phase, spec.hat !== 'none' && (k >> 6) % 5 < 2)) n++;
       }
     }
+    for (const c of this.crowd) c.end();
+  }
 
-    for (let i = rigIdx; i < this.nearPeds.length; i++) {
-      this.nearPeds[i].group.visible = false;
+  private updateBoats(dt: number, elapsed: number): void {
+    for (const b of this.boats) {
+      const o = this.dummy;
+      if (b.kind === 'basket' || b.kind === 'anchored') {
+        const big = b.kind === 'anchored' ? 0.45 : 1;
+        o.position.set(b.xCenter, Math.sin(elapsed * 2.1 * big + b.phase) * 0.08, b.zStart);
+        o.rotation.set(Math.cos(elapsed * 1.6 * big + b.phase) * 0.05 * big, b.yaw + Math.sin(elapsed * 0.11 + b.phase) * 0.12, Math.sin(elapsed * 1.4 * big + b.phase) * 0.06);
+      } else {
+        b.t += b.dir * b.speed * dt;
+        if (b.t >= 1) {
+          b.t = 1;
+          b.dir = -1;
+        } else if (b.t <= 0) {
+          b.t = 0;
+          b.dir = 1;
+        }
+        const z = THREE.MathUtils.lerp(b.zStart, b.zEnd, b.t);
+        const curveX = b.kind === 'cruise' ? (z > 0 ? z * 0.16 : z < -1400 ? (z + 1400) * 0.15 : 0) : 0;
+        o.position.set(b.xCenter + curveX + Math.sin(elapsed * 0.22 + b.phase) * 6, Math.sin(elapsed * 1.1 + b.phase) * 0.09, z);
+        // bows face -Z: moving north (zStart -> zEnd) means no rotation
+        o.rotation.set(Math.cos(elapsed * 0.9 + b.phase) * 0.012, b.dir === 1 ? 0 : Math.PI, Math.sin(elapsed * 0.8 + b.phase) * 0.018);
+      }
+      const d = o.position.distanceTo(this.viewer);
+      const show = this.isVisible(o.position.x, 3, o.position.z, d, 17);
+      if (b.flag) b.flag.group.visible = show && d < 240 && this.boatFleets.length > 0;
+      if (!show) continue;
+      o.scale.setScalar(b.scale);
+      o.updateMatrix();
+      this.boatFleets[b.fleet]?.add(o.matrix, b.color, d);
+      if (b.flag?.group.visible) {
+        const g = b.flag.group;
+        g.position.copy(g.userData.at as THREE.Vector3).applyMatrix4(o.matrix);
+        g.quaternion.copy(o.quaternion);
+        M.animateVietnamFlag(b.flag.cloth, elapsed, b.phase, 0.1);
+      }
     }
-    this.walkers.count = instIdx;
-    this.walkers.instanceMatrix.needsUpdate = true;
-    this.walkerU.uTime.value = elapsed;
   }
 
   update(dt: number, elapsed: number, nightFactor: number): void {
-    // 1) Update emissive headlight / taillight / night glow uniforms
-    this.bikeU.uHead.value = 0.8 + nightFactor * 16;
-    this.bikeU.uTail.value = 0.3 + nightFactor * 4;
-    this.carU.uHead.value = 0.3 + nightFactor * 14;
-    this.carU.uTail.value = 0.25 + nightFactor * 4;
-    for (const f of this.carFleets) {
-      if (!f) continue;
-      for (const em of f.emissiveMats) em.emissiveIntensity = nightFactor * 2.8;
-    }
-    if (this.vespaFleet) {
-      for (const em of this.vespaFleet.emissiveMats) em.emissiveIntensity = nightFactor * 2.6;
-    }
+    const u: FleetUniforms = this.fleetMat.uniforms, bu = this.boatMat.uniforms;
+    u.uHead.value = 0.12 + nightFactor * 7;
+    u.uTail.value = 0.05 + nightFactor * 1.2;
+    u.uNeon.value = 0.12 + nightFactor * 2.2;
+    bu.uNeon.value = 0.1 + nightFactor * 2.6;
+    this.fallbackU.uHead.value = 0.3 + nightFactor * 14;
+    this.fallbackU.uTail.value = 0.25 + nightFactor * 4;
 
-    // 2) Reset all instanced fleet counters
-    this.carFleets.forEach((f) => this.beginFleet(f));
-    this.farCarFleets.forEach((f) => this.beginFleet(f));
-    this.beginFleet(this.vespaFleet);
-    this.farBikes.begin();
-    this.fallbackBikes.begin();
-    this.fallbackBikeRiders.begin();
-    this.fallbackCars.begin();
-    this.fallbackParkedBikes.begin();
-    this.fallbackParkedCars.begin();
+    for (const f of this.fleets()) f.begin();
 
-    let riderCount = 0;
-
-    // 3) Update moving road traffic grounded cleanly on RoadSystem / Bridge decks (NO +0.34 hack!)
+    this.repopulate();
+    this.frame++;
     for (const a of this.traffic) {
-      const path = this.paths[a.pathIdx];
-      a.dist += a.dir * a.speed * dt;
-      if (a.dist >= path.totalLen) {
-        a.dist = path.totalLen;
-        a.dir = -1;
-      } else if (a.dist <= 0) {
-        a.dist = 0;
-        a.dir = 1;
-      }
-
-      const s = this.samplePath(path, a.dist);
-      const fx = s.tx * a.dir;
-      const fz = s.tz * a.dir;
-      const rx = -fz;
-      const rz = fx;
-      const wx = s.x + rx * a.laneOffset;
-      const wz = s.z + rz * a.laneOffset;
-      const wy = Math.max(0.25, this.world.getSurfaceHeight(wx, wz));
-      const d = Math.hypot(wx - this.viewer.x, wy - this.viewer.y, wz - this.viewer.z);
-      if (!this.isVisible(wx, wy, wz, d, 3.5)) continue;
-
-      const yaw = Math.atan2(-fx, -fz);
-      this.dummy.position.set(wx, wy, wz);
-      this.dummy.rotation.set(0, yaw, 0);
-      this.dummy.scale.set(1, 1, 1);
-      this.dummy.updateMatrix();
-
-      if (a.kind === 'motorbike') {
-        const col = this.tmpColor.setHex(BIKE_COLORS[a.colorIdx]);
-        if (this.vespaReady && d < this.nearBikeDist) {
-          this.addFleet(this.vespaFleet, this.dummy.matrix, col);
-          if (this.riderMeshes.length && riderCount < this.countMotorbikes) {
-            const jCol = this.tmpColor.setHex(RIDER_JACKETS[a.typeIdx % RIDER_JACKETS.length]);
-            for (const rm of this.riderMeshes) {
-              rm.setMatrixAt(riderCount, this.dummy.matrix);
-              if (rm.instanceColor) rm.setColorAt(riderCount, jCol);
-            }
-            riderCount++;
-          }
-        } else if (this.vespaReady && d < 520) {
-          this.farBikes.add(this.dummy.matrix, col, this.viewer, null);
-        } else if (!this.vespaReady) {
-          this.fallbackBikes.add(this.dummy.matrix, col, this.viewer, null);
-          this.fallbackBikeRiders.add(
-            this.dummy.matrix,
-            this.tmpColor.setHex(RIDER_JACKETS[a.typeIdx % RIDER_JACKETS.length]),
-            this.viewer,
-            null
-          );
-        }
-      } else {
-        const col = this.tmpColor.setHex(CAR_COLORS[a.colorIdx]);
-        if (this.trafficGlbsReady) {
-          const fleet = d < this.nearCarDist
-            ? this.carFleets[a.variant] ?? this.farCarFleets[a.variant % 3]
-            : this.farCarFleets[a.variant % 3] ?? this.carFleets[a.variant];
-          this.addFleet(fleet, this.dummy.matrix, col);
+      if ((this.frame + a.typeIdx) % 6 === 0) a.want = this.target(a);
+      a.cur += (a.want - a.cur) * Math.min(1, dt * 2.5);
+      a.dist += a.dir * a.cur * dt;
+      let path = this.paths[a.pathIdx];
+      if (a.dist > path.totalLen || a.dist < 0) {
+        const on = this.links[a.pathIdx * 2 + (a.dir === 1 ? 0 : 1)];
+        if (on.length) {
+          const n = on[Math.floor(Math.random() * on.length)];
+          a.pathIdx = n.path;
+          a.dir = n.dir;
+          path = this.paths[n.path];
+          a.dist = n.dir === 1 ? 0 : path.totalLen;
+          a.laneOffset = this.laneFor(a);
+          const s = this.samplePath(path, a.dist);
+          a.ox = a.x - (s.x - s.tz * a.dir * a.laneOffset);
+          a.oz = a.z - (s.z + s.tx * a.dir * a.laneOffset);
+        } else if (path.oneway) {
+          a.dist = 0;
+          a.x = 1e9; // re-enters somewhere near the viewer
+          continue;
         } else {
-          this.fallbackCars.add(this.dummy.matrix, col, this.viewer, null);
+          a.dir = a.dir === 1 ? -1 : 1;
+          a.dist = THREE.MathUtils.clamp(a.dist, 0, path.totalLen);
         }
       }
-    }
-
-    // 4) Parked scooters/cars & pedestrians
-    this.updateStreetSpots();
-    this.updatePedestrians(dt, elapsed);
-
-    // 5) Commit instanced matrices & counts
-    this.carFleets.forEach((f) => this.endFleet(f));
-    this.farCarFleets.forEach((f) => this.endFleet(f));
-    this.endFleet(this.vespaFleet);
-    this.farBikes.end();
-    this.fallbackBikes.end();
-    this.fallbackBikeRiders.end();
-    this.fallbackCars.end();
-    this.fallbackParkedBikes.end();
-    this.fallbackParkedCars.end();
-
-    for (const rm of this.riderMeshes) {
-      rm.count = riderCount;
-      rm.visible = riderCount > 0;
-      rm.instanceMatrix.needsUpdate = true;
-      if (rm.instanceColor) rm.instanceColor.needsUpdate = true;
-    }
-
-    // 6) Update Han River cruise ships, ferries, fishing vessels & basket boats
-    for (const b of this.boats) {
-      if (b.isBasket) {
-        b.group.position.y = -0.14 + Math.sin(elapsed * 2.1 + b.phase) * 0.08;
-        b.group.rotation.z = Math.sin(elapsed * 1.4 + b.phase) * 0.06;
-        b.group.rotation.x = Math.cos(elapsed * 1.6 + b.phase) * 0.05;
+      if (a.x > 1e8) continue;
+      const s = this.samplePath(path, a.dist);
+      const fx = s.tx * a.dir, fz = s.tz * a.dir;
+      const slip = Math.exp(-dt * 1.4);
+      a.ox *= slip;
+      a.oz *= slip;
+      const wx = (a.x = s.x - fz * a.laneOffset + a.ox), wz = (a.z = s.z + fx * a.laneOffset + a.oz);
+      const dx = wx - this.viewer.x, dz = wz - this.viewer.z;
+      if (dx * dx + dz * dz > 640 * 640) {
+        a.yaw = NaN;
         continue;
       }
+      const wy = path.lift === undefined ? Math.max(0.25, this.world.getSurfaceHeight(wx, wz)) : this.roadHeight(s.x, s.z, -s.tz * a.dir * Math.sign(a.laneOffset), s.tx * a.dir * Math.sign(a.laneOffset), path.width / 2, Math.hypot(wx - s.x, wz - s.z), path.lift);
+      const d = Math.hypot(dx, wy - this.viewer.y, dz);
+      // ease into bends instead of snapping at road vertices
+      const yaw = Math.atan2(-fx, -fz);
+      let turn = Number.isNaN(a.yaw) ? 0 : yaw - a.yaw;
+      turn = Math.atan2(Math.sin(turn), Math.cos(turn));
+      if (Number.isNaN(a.yaw) || Math.abs(turn) > 2) a.yaw = yaw;
+      else a.yaw += turn * Math.min(1, dt * 5);
+      if (!this.isVisible(wx, wy, wz, d, a.variant === BUS ? 6.5 : 3.5)) continue;
 
-      b.t += b.dir * b.speed * dt;
-      if (b.t >= 1) {
-        b.t = 1;
-        b.dir = -1;
-      } else if (b.t <= 0) {
-        b.t = 0;
-        b.dir = 1;
+      this.dummy.position.set(wx, wy, wz);
+      this.dummy.rotation.set(0, a.yaw, a.bike ? THREE.MathUtils.clamp(turn * 0.6, -0.3, 0.3) : 0);
+      this.dummy.scale.setScalar(1);
+      this.dummy.updateMatrix();
+      const m = this.dummy.matrix;
+      if (a.bike) {
+        const r = RIDERS[a.variant];
+        this.bikes[r.dream ? 1 : 0].add(m, BIKE_COLORS[a.color], d);
+        this.riders[a.variant]?.add(m, SHIRTS[(a.typeIdx * 5) % SHIRTS.length], d);
+        if (a.typeIdx % 4 === 1) this.pillion?.add(m, SHIRTS[(a.typeIdx * 5 + 3) % SHIRTS.length], d);
+      } else {
+        this.addCar(a.variant, a.color, m, d);
       }
-      const z = THREE.MathUtils.lerp(b.zStart, b.zEnd, b.t);
-      const swayX = Math.sin(elapsed * 0.22 + b.phase) * 6;
-      const curveX = b.isCruise ? (z > 0 ? z * 0.16 : z < -1400 ? (z + 1400) * 0.15 : 0) : 0;
-      b.group.position.set(b.xCenter + curveX + swayX, Math.sin(elapsed * 1.4 + b.phase) * 0.14, z);
-      // GLB bows face -Z: moving North (zStart -> zEnd, -Z) => rotation.y = 0
-      b.group.rotation.y = b.dir === 1 ? 0 : Math.PI;
-      b.group.rotation.z = Math.sin(elapsed * 1.1 + b.phase) * 0.035;
-      b.group.rotation.x = Math.cos(elapsed * 1.3 + b.phase) * 0.022;
-
-      for (const cm of b.cabinMats) {
-        cm.emissiveIntensity = b.isCruise ? 0.3 + nightFactor * 2.1 : 0.15 + nightFactor * 1.6;
-      }
-      for (const tm of b.trimMats) {
-        tm.emissiveIntensity = 0.35 + nightFactor * 2.6;
-      }
-      if (b.flagCloth) M.animateVietnamFlag(b.flagCloth, elapsed, b.phase, 0.1);
     }
 
-    // 7) Update soaring coastal seabirds
+    this.updateStreetSpots();
+    this.updatePedestrians(elapsed);
+    this.updateBoats(dt, elapsed);
+    for (const f of this.fleets()) f.end();
+
+    // Update soaring coastal seabirds
     for (let i = 0; i < this.birds.length; i++) {
       const bird = this.birds[i];
       bird.angle += bird.angularSpeed * dt;
@@ -1604,10 +907,8 @@ export class AmbientLife {
 
   dispose(): void {
     this.disposed = true;
-    for (const p of this.nearPeds) p.mixer?.stopAllAction();
-    this.group.traverse((obj) => {
-      const m = obj as THREE.Mesh;
-      if (m.geometry) m.geometry.dispose();
-    });
+    for (const c of this.crowd) c.dispose();
+    for (const f of this.fleets()) f.dispose();
+    this.group.traverse((obj) => (obj as THREE.Mesh).geometry?.dispose());
   }
 }

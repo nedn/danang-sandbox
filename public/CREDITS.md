@@ -1,6 +1,6 @@
 # 3D Model Credits & Licenses
 
-All 3D models under `public/models/` are open-license assets fetched, simplified, texture-compressed, and Meshopt-encoded via [`scripts/fetch_models.mjs`](../scripts/fetch_models.mjs). Total size: **5.70 MB** across 31 self-contained binary GLB files.
+All 3D models under `public/models/` are open-license assets fetched, simplified, texture-compressed, and Meshopt-encoded via [`scripts/fetch_models.mjs`](../scripts/fetch_models.mjs) and [`scripts/people_vehicles`](../scripts/people_vehicles/README.md).
 
 Draco WebAssembly decoder files under `public/draco/` are copied from `three` (`0.174.0`, MIT License).
 
@@ -43,38 +43,32 @@ Sketchfab originals retrieved through the [Objaverse](https://huggingface.co/dat
 | File | Original Work | Author | Source URL | License | Modifications |
 |---|---|---|---|---|---|
 | `models/vehicles/honda-city.glb` | Honda City 2017 | [dewa](https://sketchfab.com/dewa) | https://sketchfab.com/3d-models/75671276d4da476294202a5dc050a99e | **CC BY 4.0** | Textures resized to ≤512px JPEG, deduped, pruned, Meshopt compressed. |
-| `models/vehicles/toyota-camry.glb` | Toyota Camry 40 | [Ford mondeo](https://sketchfab.com/tnikita) | https://sketchfab.com/3d-models/560c174d073f4a10bb153ded41ada8c9 | **CC BY 4.0** | Deduped, pruned, Meshopt compressed. |
-| `models/vehicles/honda-civic.glb` | 1991 Honda Civic EG6 | [rifdanzz](https://sketchfab.com/rifdanzz) | https://sketchfab.com/3d-models/f81da34570b145deb463fa091604d251 | **CC BY 4.0** | Textures resized to ≤512px JPEG, deduped, pruned, Meshopt compressed. |
-| `models/vehicles/hyundai-tucson.glb` | 2015 Hyundai Tucson | [razor24](https://sketchfab.com/razor24) | https://sketchfab.com/3d-models/7674a3bd168a451daf73fc0a33d39589 | **CC BY 4.0** | Simplified (33.2k → 21.0k tris), deduped, pruned, Meshopt compressed. |
-| `models/vehicles/suzuki-carry.glb` | Suzuki Carry Minivan | [ProPolyModels](https://sketchfab.com/ProPolyModels) | https://sketchfab.com/3d-models/5c0007c0c6ed4d298b8c80646efa09d2 | **CC BY 4.0** | Simplified (72.5k → 34.5k tris), textures resized to ≤512px, Meshopt compressed. |
-| `models/vehicles/honda-cb-750.glb` | Honda CB 750 F Super Sport 1970 | [Alex.Ka.](https://sketchfab.com/Alex.Ka.) | https://sketchfab.com/3d-models/none-f121301624174b179ca4d50158797b03 | **CC BY 4.0** | Simplified (27.7k → 14.4k tris), textures resized to ≤512px, Meshopt compressed. |
+| `models/vehicles/city.glb` | Honda City 2017 | [dewa](https://sketchfab.com/dewa) | https://sketchfab.com/3d-models/75671276d4da476294202a5dc050a99e | **CC BY 4.0** | Traffic version of the same model: one vertex-coloured mesh, two detail levels. |
+| `models/vehicles/sprinter.glb` | Mercedes Benz Sprinter 2006 | Max-5532 | https://sketchfab.com/3d-models/f69de1315bb049c8946d57f6006acd73 | **CC BY 4.0** | One vertex-coloured mesh, two detail levels. |
+| `models/vehicles/camry.glb` | Toyota Camry 40 | [Ford mondeo](https://sketchfab.com/tnikita) | https://sketchfab.com/3d-models/560c174d073f4a10bb153ded41ada8c9 | **CC BY 4.0** | Merged into one vertex-coloured mesh, simplified to two detail levels (≤6k / ~950 tris), Meshopt compressed. |
+| `models/vehicles/civic.glb` | 1991 Honda Civic EG6 | [rifdanzz](https://sketchfab.com/rifdanzz) | https://sketchfab.com/3d-models/f81da34570b145deb463fa091604d251 | **CC BY 4.0** | Merged into one vertex-coloured mesh, simplified to two detail levels (≤6k / ~950 tris), Meshopt compressed. |
+| `models/vehicles/tucson.glb` | 2015 Hyundai Tucson | [razor24](https://sketchfab.com/razor24) | https://sketchfab.com/3d-models/7674a3bd168a451daf73fc0a33d39589 | **CC BY 4.0** | Merged into one vertex-coloured mesh, simplified to two detail levels (≤6k / ~950 tris), Meshopt compressed. |
+| `models/vehicles/carry.glb` | Suzuki Carry Minivan | [ProPolyModels](https://sketchfab.com/ProPolyModels) | https://sketchfab.com/3d-models/5c0007c0c6ed4d298b8c80646efa09d2 | **CC BY 4.0** | Merged into one vertex-coloured mesh, simplified to two detail levels (≤6k / ~950 tris), Meshopt compressed. |
 
 Catalog metadata curated via [pedrosoandre/carros](https://github.com/pedrosoandre/carros). Attribution required under [Creative Commons Attribution 4.0 International](https://creativecommons.org/licenses/by/4.0/).
 
-### Scooter (`rtmandreyev/construct`)
+### Scooters
 
-| File | Model | Source | License | Modifications |
-|---|---|---|---|---|
-| `models/vehicles/vespa.glb` | Vespa GS150 (`examples/vespa-gs150`) | [rtmandreyev/construct](https://github.com/rtmandreyev/construct) | **Apache-2.0** | Exported with `--wire none --merge`, simplified (44.7k → 14.4k tris), Meshopt compressed. Preserves steering/stand animations & fork nodes. |
+| File | Original Work | Author | Source URL | License | Modifications |
+|---|---|---|---|---|---|
+| `models/vehicles/scooter.glb`, `models/vehicles/scooter_lod.glb` | 125cc Scooter - Motorcycle | empty_mirror | https://sketchfab.com/3d-models/efe90392b2154e4e9d7dfe7e39952c68 | **CC BY 4.0** | Split into body / steering / wheels, textures baked to vertex colour, repainted, rescaled to 1.86 m; two-level traffic version. |
+| `models/vehicles/dream.glb` | SYM E-SR 110 Moped (Honda EX5) | Bandit.545 | https://sketchfab.com/3d-models/518a7d5a4a0b41218650ee0823320f5a | **CC BY 4.0** | Textures baked to vertex colour, rescaled, two detail levels. |
 
-### Far-LOD Vehicles (Kenney via `shorepine/kenney`)
-
-| File | Model | Author / Source | License | Modifications |
-|---|---|---|---|---|
-| `models/vehicles/kenney-sedan.glb` | Car Kit — Sedan | [Kenney](https://kenney.nl) via [shorepine/kenney](https://github.com/shorepine/kenney) | **CC0 1.0 Public Domain** | Embedded `Textures/colormap.png`, Meshopt compressed. |
-| `models/vehicles/kenney-taxi.glb` | Car Kit — Taxi | [Kenney](https://kenney.nl) via [shorepine/kenney](https://github.com/shorepine/kenney) | **CC0 1.0 Public Domain** | Embedded `Textures/colormap.png`, Meshopt compressed. |
-| `models/vehicles/kenney-suv.glb` | Car Kit — SUV | [Kenney](https://kenney.nl) via [shorepine/kenney](https://github.com/shorepine/kenney) | **CC0 1.0 Public Domain** | Embedded `Textures/colormap.png`, Meshopt compressed. |
+City bus, cyclo, taxi signs, dragon-boat hulls and basket boats are original procedural models (`src/render/daNangFleet.ts`).
 
 ---
 
 ## Boats
 
-| File | Model | Author / Source | License | Modifications |
-|---|---|---|---|---|
-| `models/boats/fishing_boat.glb` | Fishing Boat | [bilawalsidhu/gods-eye-view](https://github.com/bilawalsidhu/gods-eye-view) | **MIT** | Deduped, pruned, Meshopt compressed. |
-| `models/boats/cruise_ship.glb` | Cruise Ship | [bilawalsidhu/gods-eye-view](https://github.com/bilawalsidhu/gods-eye-view) | **MIT** | Deduped, pruned, Meshopt compressed. |
-| `models/boats/fast_ferry.glb` | Fast Ferry | [bilawalsidhu/gods-eye-view](https://github.com/bilawalsidhu/gods-eye-view) | **MIT** | Deduped, pruned, Meshopt compressed. |
-| `models/boats/boat-speed.glb` | Watercraft Kit — Speedboat A | [Kenney](https://kenney.nl) via [shorepine/kenney](https://github.com/shorepine/kenney) | **CC0 1.0 Public Domain** | Embedded `Textures/colormap.png`, Meshopt compressed. |
+| File | Original Work | Author | Source URL | License | Modifications |
+|---|---|---|---|---|---|
+| `models/boats/dragon_head.glb` | Chinese Dragon | youmeowmeow | https://sketchfab.com/3d-models/fa05f2a6596041938152a84a956212e0 | **CC BY 4.0** | Head cut off as a boat prow, gold / red repaint, two detail levels. |
+| `models/boats/fishing_trawler.glb` | Fishing Boat | masterjack20 | https://sketchfab.com/3d-models/649c006b72e748bf84e7cda011faaff2 | **CC BY 4.0** | Repainted Vietnamese blue with red bow band, two detail levels; painted eyes added in code. |
 
 ---
 
@@ -82,7 +76,7 @@ Catalog metadata curated via [pedrosoandre/carros](https://github.com/pedrosoand
 
 | File | Model | Author / Source | License | Modifications |
 |---|---|---|---|---|
-| `models/aircraft/airplane.glb` | Light Propeller Airplane | [swift502/Sketchbook](https://github.com/swift502/Sketchbook) | **MIT** | Stripped physics collision helper nodes, textures resized to ≤512px, Meshopt compressed. Control surfaces preserved. |
+| `models/aircraft/seaplane.glb` | Cessna L19 - O1 with floats | helijah, https://sketchfab.com/3d-models/0dc504d11c284f648d93efd6b0e8495b | **CC BY 4.0** | Repainted white / blue, military markings removed, simplified, propeller separated. |
 | `models/aircraft/A320_nologo.glb` | Airbus A320 (logo-free) | [amvlab/aircraft-models](https://github.com/amvlab/aircraft-models) | **CC BY 4.0** | Deduped, pruned, Meshopt compressed. |
 | `models/aircraft/B737_nologo.glb` | Boeing 737 (logo-free) | [amvlab/aircraft-models](https://github.com/amvlab/aircraft-models) | **CC BY 4.0** | Deduped, pruned, Meshopt compressed. |
 | `models/aircraft/at72.glb` | ATR-72 Turboprop | [bilawalsidhu/gods-eye-view](https://github.com/bilawalsidhu/gods-eye-view) | **MIT** | Deduped, pruned, Meshopt compressed. |
@@ -91,12 +85,27 @@ Airport terminals, airliners, ground equipment, beach furniture and basket-boat 
 
 ---
 
-## Characters
+## People
+
+Avatars and motion capture: [Microsoft Rocketbox Avatar Library](https://github.com/microsoft/Microsoft-Rocketbox), © Microsoft, **MIT** (relicensed November 2020).
+Reduced to 43 bones, one atlas (WebP) and two or three detail levels; clothing recoloured per person at run time.
+
+| File | Source avatar / clips |
+|---|---|
+| `models/people/m_polo.glb` | Male_Adult_01 |
+| `models/people/m_track.glb` | Male_Adult_10 |
+| `models/people/m_tee.glb` | Male_Adult_09 (shirt print removed) |
+| `models/people/m_office.glb` | Business_Male_06 |
+| `models/people/f_hoodie.glb` | Female_Adult_12 |
+| `models/people/f_top.glb` | Female_Adult_03 |
+| `models/people/f_jacket.glb` | Female_Adult_05 |
+| `models/people/f_aodai.glb` | Medical_Female_01 (head, hands, skeleton) wearing "Ao dai" by truongvanthang, https://sketchfab.com/3d-models/a688cd1e486c422d8f00276c66a255c8, **CC BY 4.0** (re-fitted, re-skinned, simplified) |
+| `models/people/anims.glb` | m/f_walk_neutral, m_run_slow_01, m_run_neutral, m/f_idle_neutral_01, m_sit_chair_breathe_01, m_cell_phone_textmessage |
+
+### Beachgoers
 
 | File | Model | Author / Source | License | Modifications |
 |---|---|---|---|---|
-| `models/characters/walker_animated.glb` | Universal Animation Library (Standard) Mannequin | [@Quaternius](https://quaternius.com) via [NafisRayan/Animate-Rigged-Humanoid-No-Blender](https://github.com/NafisRayan/Animate-Rigged-Humanoid-No-Blender) | **CC0 1.0 Public Domain** | Filtered to 16 locomotion/interaction clips, keyframe-resampled (`tol=0.004`), Meshopt compressed (high). |
-| `models/characters/boxman.glb` | Boxman (34 animation clips) | [swift502/Sketchbook](https://github.com/swift502/Sketchbook) | **MIT** | Keyframe-resampled (`tol=0.003`), texture ≤512px, Meshopt compressed. |
 | `models/characters/men_beach.glb` | Ultimate Modular Men — Beach | [@Quaternius](https://quaternius.com) via [trebeljahr/quaternius-showcase](https://github.com/trebeljahr/quaternius-showcase) | **CC0 1.0 Public Domain** | Deduped, pruned, Meshopt compressed. |
 | `models/characters/men_casual.glb` | Ultimate Modular Men — Casual | [@Quaternius](https://quaternius.com) via [trebeljahr/quaternius-showcase](https://github.com/trebeljahr/quaternius-showcase) | **CC0 1.0 Public Domain** | Deduped, pruned, Meshopt compressed. |
 | `models/characters/women_casual.glb` | Ultimate Modular Women — Casual | [@Quaternius](https://quaternius.com) via [trebeljahr/quaternius-showcase](https://github.com/trebeljahr/quaternius-showcase) | **CC0 1.0 Public Domain** | Deduped, pruned, Meshopt compressed. |

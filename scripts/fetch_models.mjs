@@ -9,10 +9,8 @@
  *   npm install @gltf-transform/core @gltf-transform/extensions @gltf-transform/functions meshoptimizer sharp
  *
  * Lady Buddha, dragon-carp and Linh Ung courtyard sculptures are baked separately by scripts/sculpt/build.mjs.
- *
- * Optional for re-exporting vespa.glb from source:
- *   git clone --depth 1 https://github.com/rtmandreyev/construct.git <scratch>/construct
- *   python3 <scratch>/construct/construct_hologram/cli.py export <scratch>/construct/examples/vespa-gs150/scene.json --wire none --merge --out <raw>/vehicles/vespa_clean.glb
+ * People, traffic vehicles, boats and the floatplane are built afterwards by scripts/people_vehicles (see its README);
+ * `sourceOnly` cars are written to <raw>/carros for that step instead of public/models.
  */
 
 import fs from 'node:fs';
@@ -33,7 +31,6 @@ const args = Object.fromEntries(
 );
 const RAW_DIR = args['raw-dir'] ? path.resolve(String(args['raw-dir'])) : path.join(REPO_ROOT, '.cache', 'raw_models');
 const SKIP_DOWNLOAD = Boolean(args['skip-download']);
-const UAL_PATH = args['ual-path'] ? path.resolve(String(args['ual-path'])) : path.join(RAW_DIR, 'UAL1_Standard.glb');
 
 const toolsDir = process.env.GLTF_TOOLS_DIR || path.join(REPO_ROOT, 'node_modules');
 const req = createRequire(path.join(toolsDir, '_resolver.js'));
@@ -43,25 +40,6 @@ const { KHRONOS_EXTENSIONS, EXTMeshoptCompression } = req('@gltf-transform/exten
 const { weld, dedup, prune, simplify, meshopt, flatten, join, resample, getBounds, quantize } = req('@gltf-transform/functions');
 const { MeshoptDecoder, MeshoptEncoder, MeshoptSimplifier } = req('meshoptimizer');
 const sharp = req('sharp');
-
-const KEEP_WALKER_CLIPS = new Set([
-  'Idle_Loop',
-  'Walk_Loop',
-  'Walk_Formal_Loop',
-  'Jog_Fwd_Loop',
-  'Sprint_Loop',
-  'Jump_Start',
-  'Jump_Loop',
-  'Jump_Land',
-  'Driving_Loop',
-  'Sitting_Idle_Loop',
-  'Swim_Idle_Loop',
-  'Swim_Fwd_Loop',
-  'Crouch_Idle_Loop',
-  'Crouch_Fwd_Loop',
-  'Idle_Talking_Loop',
-  'Dance_Loop',
-]);
 
 const KENNEY_TEX_URLS = {
   car: 'https://raw.githubusercontent.com/shorepine/kenney/main/3d/car/Textures/colormap.png',
@@ -87,6 +65,7 @@ const ASSETS = [
   // Vehicles (pedrosoandre/carros CC BY 4.0)
   {
     out: 'vehicles/honda-city.glb',
+    alsoSource: true,
     raw: 'vehicles/honda-city.glb',
     url: 'https://raw.githubusercontent.com/pedrosoandre/carros/main/assets/honda-city.glb',
     stripNodeSubstrings: ['shadow_shadow_'],
@@ -96,12 +75,14 @@ const ASSETS = [
   },
   {
     out: 'vehicles/toyota-camry.glb',
+    sourceOnly: true,
     raw: 'vehicles/toyota-camry.glb',
     url: 'https://raw.githubusercontent.com/pedrosoandre/carros/main/assets/toyota-camry.glb',
     meshoptLevel: 'medium',
   },
   {
     out: 'vehicles/honda-civic.glb',
+    sourceOnly: true,
     raw: 'vehicles/honda-civic.glb',
     url: 'https://raw.githubusercontent.com/pedrosoandre/carros/main/assets/honda-civic.glb',
     maxTex: 512,
@@ -110,6 +91,7 @@ const ASSETS = [
   },
   {
     out: 'vehicles/hyundai-tucson.glb',
+    sourceOnly: true,
     raw: 'vehicles/hyundai-tucson.glb',
     url: 'https://raw.githubusercontent.com/pedrosoandre/carros/main/assets/hyundai-tucson.glb',
     simplifyRatio: 0.48,
@@ -118,6 +100,7 @@ const ASSETS = [
   },
   {
     out: 'vehicles/suzuki-carry.glb',
+    sourceOnly: true,
     raw: 'vehicles/suzuki-carry.glb',
     url: 'https://raw.githubusercontent.com/pedrosoandre/carros/main/assets/suzuki-carry.glb',
     simplifyRatio: 0.22,
@@ -126,86 +109,11 @@ const ASSETS = [
     jpegQuality: 78,
     meshoptLevel: 'medium',
   },
-  {
-    out: 'vehicles/honda-cb-750.glb',
-    raw: 'vehicles/honda-cb-750.glb',
-    url: 'https://raw.githubusercontent.com/pedrosoandre/carros/main/assets/honda-cb-750.glb',
-    simplifyRatio: 0.52,
-    simplifyError: 0.012,
-    maxTex: 512,
-    jpegQuality: 80,
-    meshoptLevel: 'medium',
-  },
 
-  // Vehicles (rtmandreyev/construct Apache-2.0 — exported with --wire none --merge)
-  {
-    out: 'vehicles/vespa.glb',
-    raw: 'vehicles/vespa_clean.glb',
-    simplifyRatio: 0.27,
-    simplifyError: 0.02,
-    meshoptLevel: 'medium',
-  },
 
-  // Vehicles (shorepine/kenney CC0-1.0)
-  {
-    out: 'vehicles/kenney-sedan.glb',
-    raw: 'vehicles/kenney-sedan.glb',
-    url: 'https://raw.githubusercontent.com/shorepine/kenney/main/3d/car/sedan.glb',
-    embedTex: 'car',
-    meshoptLevel: 'medium',
-  },
-  {
-    out: 'vehicles/kenney-taxi.glb',
-    raw: 'vehicles/kenney-taxi.glb',
-    url: 'https://raw.githubusercontent.com/shorepine/kenney/main/3d/car/taxi.glb',
-    embedTex: 'car',
-    meshoptLevel: 'medium',
-  },
-  {
-    out: 'vehicles/kenney-suv.glb',
-    raw: 'vehicles/kenney-suv.glb',
-    url: 'https://raw.githubusercontent.com/shorepine/kenney/main/3d/car/suv.glb',
-    embedTex: 'car',
-    meshoptLevel: 'medium',
-  },
 
-  // Boats (bilawalsidhu/gods-eye-view MIT + shorepine/kenney CC0-1.0)
-  {
-    out: 'boats/fishing_boat.glb',
-    raw: 'boats/fishing_boat.glb',
-    url: 'https://raw.githubusercontent.com/bilawalsidhu/gods-eye-view/main/public/models/fleet/ships/fishing_boat.glb',
-    meshoptLevel: 'medium',
-  },
-  {
-    out: 'boats/cruise_ship.glb',
-    raw: 'boats/cruise_ship.glb',
-    url: 'https://raw.githubusercontent.com/bilawalsidhu/gods-eye-view/main/public/models/fleet/ships/cruise_ship.glb',
-    meshoptLevel: 'medium',
-  },
-  {
-    out: 'boats/fast_ferry.glb',
-    raw: 'boats/fast_ferry.glb',
-    url: 'https://raw.githubusercontent.com/bilawalsidhu/gods-eye-view/main/public/models/fleet/ships/fast_ferry.glb',
-    meshoptLevel: 'medium',
-  },
-  {
-    out: 'boats/boat-speed.glb',
-    raw: 'boats/boat-speed.glb',
-    url: 'https://raw.githubusercontent.com/shorepine/kenney/main/3d/watercraft/boat-speed-a.glb',
-    embedTex: 'watercraft',
-    meshoptLevel: 'medium',
-  },
 
-  // Aircraft (swift502/Sketchbook MIT + amvlab/aircraft-models CC BY 4.0 + gods-eye-view MIT)
-  {
-    out: 'aircraft/airplane.glb',
-    raw: 'aircraft/airplane.glb',
-    url: 'https://raw.githubusercontent.com/swift502/Sketchbook/master/build/assets/airplane.glb',
-    stripCollisions: true,
-    maxTex: 512,
-    jpegQuality: 82,
-    meshoptLevel: 'medium',
-  },
+  // Aircraft (amvlab/aircraft-models CC BY 4.0 + gods-eye-view MIT)
   {
     out: 'aircraft/A320_nologo.glb',
     raw: 'aircraft/A320_nologo.glb',
@@ -229,24 +137,7 @@ const ASSETS = [
     meshoptLevel: 'medium',
   },
 
-  // Characters (Quaternius UAL1 CC0 + Sketchbook MIT + Quaternius modular CC0)
-  {
-    out: 'characters/walker_animated.glb',
-    raw: '__UAL__',
-    url: 'https://raw.githubusercontent.com/NafisRayan/Animate-Rigged-Humanoid-No-Blender/main/Universal%20Animation%20Library%5BStandard%5D/Universal%20Animation%20Library%5BStandard%5D/Unreal-Godot/UAL1_Standard.glb',
-    keepClips: KEEP_WALKER_CLIPS,
-    resampleTol: 0.004,
-    meshoptLevel: 'high',
-  },
-  {
-    out: 'characters/boxman.glb',
-    raw: 'characters/boxman.glb',
-    url: 'https://raw.githubusercontent.com/swift502/Sketchbook/master/build/assets/boxman.glb',
-    resampleTol: 0.003,
-    maxTex: 512,
-    jpegQuality: 82,
-    meshoptLevel: 'medium',
-  },
+  // Characters (Quaternius modular CC0, beachgoers)
   {
     out: 'characters/men_beach.glb',
     raw: 'characters/men_beach.glb',
@@ -476,11 +367,7 @@ async function main() {
   let totalBytes = 0;
 
   for (const spec of ASSETS) {
-    const rawPath = spec.raw === '__UAL__' ? UAL_PATH : path.join(RAW_DIR, spec.raw);
-    if (spec.out === 'vehicles/vespa.glb' && !fs.existsSync(rawPath)) {
-      console.log('Exporting vespa_clean.glb requires rtmandreyev/construct; skipping download.');
-      throw new Error(`Missing ${rawPath}. Run construct exporter first.`);
-    }
+    const rawPath = path.join(RAW_DIR, spec.raw);
     if (spec.url) await downloadIfNeeded(spec.url, rawPath);
 
     let rawBuf = fs.readFileSync(rawPath);
@@ -611,8 +498,14 @@ async function main() {
     }
 
     const outPath = path.join(OUT_ROOT, spec.out);
-    fs.mkdirSync(path.dirname(outPath), { recursive: true });
     const outBuf = await io.writeBinary(doc);
+    if (spec.sourceOnly || spec.alsoSource) {
+      const src = path.join(RAW_DIR, 'carros', path.basename(spec.out));
+      fs.mkdirSync(path.dirname(src), { recursive: true });
+      fs.writeFileSync(src, outBuf);
+    }
+    if (spec.sourceOnly) continue;
+    fs.mkdirSync(path.dirname(outPath), { recursive: true });
     fs.writeFileSync(outPath, outBuf);
 
     // Re-read check for validity & final stats

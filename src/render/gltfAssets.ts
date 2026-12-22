@@ -35,7 +35,7 @@ export interface ModelManifestEntry {
 }
 
 /**
- * Verified catalog of all open-license GLBs under public/models/ (total 5.70 MB, self-contained).
+ * Verified catalog of all open-license GLBs under public/models/ that go through instantiateModel().
  * All URLs use relative `./models/...` to match Vite `base: './'`.
  */
 export const MODEL_MANIFEST = {
@@ -52,7 +52,7 @@ export const MODEL_MANIFEST = {
     notes: '3DMR #22/2 simplified 76.3k->41.6k tris, 285->12 draw calls, smooth welded normals. Raw bounds: X[-411.9,430.2] Y[-3.4,78.5] Z[-40.6,42.2]. Head(_0038_Orange-2,dua,dua_1) at X[-345.7,-302.4].',
   },
 
-  // Vehicles (pedrosoandre/carros CC BY 4.0)
+  // Player car (pedrosoandre/carros CC BY 4.0). Traffic, boats, floatplane and people load through fleet.ts / people.ts
   hondaCity: {
     url: './models/vehicles/honda-city.glb',
     rotateY: Math.PI, // frontlamp +Z -> -Z
@@ -63,134 +63,22 @@ export const MODEL_MANIFEST = {
     license: 'CC-BY-4.0',
     notes: 'Honda City 2017 by dewa (Sketchfab). Oversized flat ground shadow plane stripped for accurate Box3 sizing.',
   },
-  toyotaCamry: {
-    url: './models/vehicles/toyota-camry.glb',
-    rotateY: Math.PI, // front luz +Z relative to luz2 -> -Z
-    targetLength: 4.85,
-    paintMaterials: ['CAMRY'],
-    clearcoatMaterials: ['CAMRY'],
-    emissiveMaterials: ['CAMRY_luz', 'CAMRY_luz2'],
-    license: 'CC-BY-4.0',
-    notes: 'Toyota Camry 40 by Ford mondeo (Sketchfab). Great for Mai Linh/Vinasun taxis.',
-  },
-  hondaCivic: {
-    url: './models/vehicles/honda-civic.glb',
-    rotateY: Math.PI, // lampudepan/frontbumper +Z -> -Z
-    targetLength: 4.35,
-    paintMaterials: ['Car_Paint'],
-    clearcoatMaterials: ['Car_Paint'],
-    emissiveMaterials: ['lampu'],
-    license: 'CC-BY-4.0',
-    notes: '1991 Honda Civic EG6 by rifdanzz (Sketchfab).',
-  },
-  hyundaiTucson: {
-    url: './models/vehicles/hyundai-tucson.glb',
-    rotateY: Math.PI, // front_lamps +Z -> -Z
-    targetLength: 4.48,
-    paintMaterials: ['varnish'],
-    clearcoatMaterials: ['varnish'],
-    emissiveMaterials: ['front_lamps', 'brakelights_red', 'rearlights_white', 'blinker_lamps', 'back_blinkers'],
-    license: 'CC-BY-4.0',
-    notes: '2015 Hyundai Tucson by razor24 (Sketchfab). Simplified 33.2k->21.0k tris.',
-  },
-  suzukiCarry: {
-    url: './models/vehicles/suzuki-carry.glb',
-    rotateY: (-3 * Math.PI) / 4, // Lights at (-124, +88), Stop at (+86, -128) => 45 deg skew
-    targetLength: 3.4,
-    paintMaterials: ['S_Boya'],
-    clearcoatMaterials: ['S_Boya'],
-    emissiveMaterials: ['Lights', 'Signal', 'Stop'],
-    license: 'CC-BY-4.0',
-    notes: 'Suzuki Carry Minivan by ProPolyModels (Sketchfab). Authentic Da Nang light truck/van.',
-  },
-  hondaCb750: {
-    url: './models/vehicles/honda-cb-750.glb',
-    rotateY: Math.PI, // headlights +Z, brakelight -Z
-    targetLength: 2.15,
-    paintMaterials: ['boby'], // typo preserved from source GLB
-    clearcoatMaterials: ['boby'],
-    emissiveMaterials: ['headlights', 'brakelight'],
-    license: 'CC-BY-4.0',
-    notes: 'Honda CB 750 F Super Sport 1970 by Alex.Ka. (Sketchfab). Simplified 27.7k->14.4k tris.',
-  },
 
-  // Vehicles (rtmandreyev/construct Apache-2.0)
-  vespa: {
-    url: './models/vehicles/vespa.glb',
-    rotateY: Math.PI, // headlamp/wheel-front +Z, rear light -Z
-    targetLength: 1.88,
-    paintMaterials: ['silver grey paint'],
-    clearcoatMaterials: ['silver grey paint'],
-    emissiveMaterials: ['headlamp glass', 'rear light'],
-    controlNodes: ['fork-steerer:steering', 'handlebar-casting:steering', 'wheel-front:steering', 'front-mudguard:steering', 'tyre-front:steering'],
-    animations: ['open', 'open:steering', 'open:stand-fold', 'open:engine-cowl-off', 'open:spare-cowl-off', 'open:engine-cowl-inspect', 'open:spare-wheel-cowl-inspect'],
-    license: 'Apache-2.0',
-    notes: 'Exported from rtmandreyev/construct examples/vespa-gs150 with --wire none --merge, simplified 44.7k->14.4k tris.',
-  },
 
-  // Vehicles (shorepine/kenney CC0-1.0 — far-LOD traffic)
-  kenneySedan: {
-    url: './models/vehicles/kenney-sedan.glb',
-    rotateY: Math.PI, // wheels front +Z
-    targetLength: 4.3,
-    controlNodes: ['wheel-front-left', 'wheel-front-right', 'wheel-back-left', 'wheel-back-right'],
-    license: 'CC0-1.0',
-  },
-  kenneyTaxi: {
-    url: './models/vehicles/kenney-taxi.glb',
-    rotateY: Math.PI,
-    targetLength: 4.4,
-    controlNodes: ['wheel-front-left', 'wheel-front-right', 'wheel-back-left', 'wheel-back-right'],
-    license: 'CC0-1.0',
-  },
-  kenneySuv: {
-    url: './models/vehicles/kenney-suv.glb',
-    rotateY: Math.PI,
-    targetLength: 4.6,
-    controlNodes: ['wheel-front-left', 'wheel-front-right', 'wheel-back-left', 'wheel-back-right'],
-    license: 'CC0-1.0',
-  },
 
-  // Boats (bilawalsidhu/gods-eye-view MIT + shorepine/kenney CC0-1.0)
-  fishingBoat: {
-    url: './models/boats/fishing_boat.glb',
-    rotateY: -Math.PI / 2, // bow -X -> -Z
-    targetLength: 13.2,
-    paintMaterials: ['fishing_boat_mat'],
-    license: 'MIT',
-  },
-  cruiseShip: {
-    url: './models/boats/cruise_ship.glb',
-    rotateY: Math.PI / 2,
-    targetLength: 32.0,
-    paintMaterials: ['cruise_ship_mat'],
-    license: 'MIT',
-    notes: 'Raw length is 318m (ocean liner); scale down to 28-40m for Han River tourist cruise boats.',
-  },
-  fastFerry: {
-    url: './models/boats/fast_ferry.glb',
-    rotateY: -Math.PI / 2, // bow -X -> -Z
-    targetLength: 26.0,
-    paintMaterials: ['fast_ferry_mat'],
-    license: 'MIT',
-  },
-  boatSpeed: {
-    url: './models/boats/boat-speed.glb',
-    rotateY: Math.PI, // bow +Z -> -Z
-    targetLength: 6.2,
-    license: 'CC0-1.0',
-  },
 
-  // Aircraft (swift502/Sketchbook MIT + amvlab/aircraft-models CC BY 4.0 + gods-eye-view MIT)
-  airplane: {
-    url: './models/aircraft/airplane.glb',
-    rotateY: Math.PI, // rotor +Z, rudder -Z
-    targetLength: 9.2,
-    paintMaterials: ['Airplane'],
-    controlNodes: ['aileron.L', 'aileron.R', 'elevator.L', 'elevator.R', 'rudder', 'rotor', 'wheel_fl', 'wheel_fl.001', 'wheel_fl.002'],
-    license: 'MIT',
-    notes: 'Sketchbook collider helpers stripped; 1,855 clean visual tris.',
-  },
+
+
+
+
+
+
+
+
+
+
+  // Aircraft (amvlab/aircraft-models CC BY 4.0 + gods-eye-view MIT)
+
   a320: {
     url: './models/aircraft/A320_nologo.glb',
     rotateY: Math.PI / 2, // nose +X, tail -X
@@ -214,32 +102,9 @@ export const MODEL_MANIFEST = {
     notes: 'ATR-72 Vietnam domestic turboprop.',
   },
 
-  // Characters (Quaternius CC0-1.0 + Sketchbook MIT)
-  walkerAnimated: {
-    url: './models/characters/walker_animated.glb',
-    rotateY: 0,
-    targetHeight: 1.75,
-    paintMaterials: ['M_Main', 'M_Joints'],
-    controlNodes: ['Head', 'neck_01', 'hand_l', 'hand_r', 'foot_l', 'foot_r'],
-    skinned: true,
-    animations: [
-      'Idle_Loop', 'Walk_Loop', 'Walk_Formal_Loop', 'Jog_Fwd_Loop', 'Sprint_Loop',
-      'Jump_Start', 'Jump_Loop', 'Jump_Land', 'Driving_Loop', 'Sitting_Idle_Loop',
-      'Swim_Idle_Loop', 'Swim_Fwd_Loop', 'Crouch_Idle_Loop', 'Crouch_Fwd_Loop',
-      'Idle_Talking_Loop', 'Dance_Loop',
-    ],
-    license: 'CC0-1.0',
-    notes: 'Quaternius Universal Animation Library (Standard) Mannequin with 16 trimmed locomotion/interaction clips. Attach nón lá/helmet to bone "Head".',
-  },
-  boxman: {
-    url: './models/characters/boxman.glb',
-    rotateY: 0,
-    targetHeight: 1.75,
-    controlNodes: ['head', 'body_upper', 'body_lower'],
-    skinned: true,
-    license: 'MIT',
-    notes: 'Sketchbook rigged dummy with 34 clips incl. idle, driving, enter_airplane_left/right, open_door_standing_left/right.',
-  },
+  // Characters (Quaternius CC0-1.0, beachgoers)
+
+
   menBeach: {
     url: './models/characters/men_beach.glb',
     rotateY: 0,
