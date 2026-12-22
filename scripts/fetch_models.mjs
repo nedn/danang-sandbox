@@ -50,17 +50,6 @@ const KENNEY_TEX_URLS = {
 /** @type {Array<{ out: string; raw: string; url?: string; embedTex?: keyof typeof KENNEY_TEX_URLS; joinMeshes?: boolean; smoothWeldMaterials?: string[]; stripCollisions?: boolean; stripNodeSubstrings?: string[]; resampleTol?: number; simplifyRatio?: number; simplifyError?: number; keepClips?: Set<string>; maxTex?: number; jpegQuality?: number; meshoptLevel?: 'medium'|'high'|false; lockBorder?: boolean }>} */
 const ASSETS = [
   // Landmarks
-  {
-    out: 'landmarks/dragon_bridge.glb',
-    raw: 'dragon_bridge.glb',
-    url: 'https://3dmr.eu/api/model/22/2',
-    joinMeshes: true,
-    smoothWeldMaterials: ['_0038_Orange', '_0038_Orange-2', 'dua', 'dua_1'],
-    simplifyRatio: 0.56,
-    simplifyError: 0.008,
-    lockBorder: false,
-    meshoptLevel: 'medium',
-  },
 
   // Vehicles (pedrosoandre/carros CC BY 4.0)
   {
@@ -114,28 +103,6 @@ const ASSETS = [
 
 
   // Aircraft (amvlab/aircraft-models CC BY 4.0 + gods-eye-view MIT)
-  {
-    out: 'aircraft/A320_nologo.glb',
-    raw: 'aircraft/A320_nologo.glb',
-    url: 'https://raw.githubusercontent.com/amvlab/aircraft-models/main/models/A320_nologo.glb',
-    maxTex: 1024,
-    jpegQuality: 82,
-    meshoptLevel: 'medium',
-  },
-  {
-    out: 'aircraft/B737_nologo.glb',
-    raw: 'aircraft/B737_nologo.glb',
-    url: 'https://raw.githubusercontent.com/amvlab/aircraft-models/main/models/B737_nologo.glb',
-    maxTex: 1024,
-    jpegQuality: 82,
-    meshoptLevel: 'medium',
-  },
-  {
-    out: 'aircraft/at72.glb',
-    raw: 'aircraft/at72.glb',
-    url: 'https://raw.githubusercontent.com/bilawalsidhu/gods-eye-view/main/public/models/fleet/aircraft/at72.glb',
-    meshoptLevel: 'medium',
-  },
 
   // Characters (Quaternius modular CC0, beachgoers)
   {
@@ -159,50 +126,10 @@ const ASSETS = [
 
   // Props (ToxSam CC0 + Quaternius CC0 + Kenney CC0)
   {
-    out: 'props/BellStructure.glb',
-    raw: 'props/BellStructure.glb',
-    url: 'https://raw.githubusercontent.com/ToxSam/cc0-models-Polygonal-Mind/main/projects/lunar-year/BellStructure.glb',
-    maxTex: 512,
-    jpegQuality: 80,
-    meshoptLevel: 'medium',
-  },
-  {
-    out: 'props/Lamp01.glb',
-    raw: 'props/Lamp01.glb',
-    url: 'https://raw.githubusercontent.com/ToxSam/cc0-models-Polygonal-Mind/main/projects/lunar-year/Lamp01.glb',
-    maxTex: 512,
-    jpegQuality: 80,
-    meshoptLevel: 'medium',
-  },
-  {
-    out: 'props/Streetlight_Single.glb',
-    raw: 'props/Streetlight_Single.glb',
-    url: 'https://raw.githubusercontent.com/trebeljahr/quaternius-showcase/main/public/glb/street_pack/Streetlight_Single.glb',
-    meshoptLevel: 'medium',
-  },
-  {
-    out: 'props/TrafficLight.glb',
-    raw: 'props/TrafficLight.glb',
-    url: 'https://raw.githubusercontent.com/trebeljahr/quaternius-showcase/main/public/glb/street_pack/TrafficLight.glb',
-    meshoptLevel: 'medium',
-  },
-  {
-    out: 'props/loungeChair.glb',
-    raw: 'props/loungeChair.glb',
-    url: 'https://raw.githubusercontent.com/shorepine/kenney/main/3d/furniture/loungeChair.glb',
-    meshoptLevel: 'medium',
-  },
-  {
     out: 'props/detail-parasol-a.glb',
     raw: 'props/detail-parasol-a.glb',
     url: 'https://raw.githubusercontent.com/shorepine/kenney/main/3d/city-commercial/detail-parasol-a.glb',
     embedTex: 'city',
-    meshoptLevel: 'medium',
-  },
-  {
-    out: 'props/chair.glb',
-    raw: 'props/chair.glb',
-    url: 'https://raw.githubusercontent.com/shorepine/kenney/main/3d/furniture/chair.glb',
     meshoptLevel: 'medium',
   },
 ];

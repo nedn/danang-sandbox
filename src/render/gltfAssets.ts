@@ -40,17 +40,6 @@ export interface ModelManifestEntry {
  */
 export const MODEL_MANIFEST = {
   // Landmarks
-  dragonBridge: {
-    url: './models/landmarks/dragon_bridge.glb',
-    // Raw GLB head is at -X, lotus tail at +X, with -2.468 deg SketchUp yaw skew.
-    // Rotating Math.PI - 0.043 places the dragon head facing East (+X) along Da Nang's axis.
-    rotateY: Math.PI - 0.043,
-    targetLength: 677,
-    paintMaterials: ['_0038_Orange', '_0038_Orange-2', 'dua', 'dua_1'],
-    stripMaterials: ['Blacktop_New', 'Fencing_Metal_Straight', 'Polished_Concrete_Old', 'Color_M00', 'material-2', 'material_0-2'],
-    license: 'CC0-1.0',
-    notes: '3DMR #22/2 simplified 76.3k->41.6k tris, 285->12 draw calls, smooth welded normals. Raw bounds: X[-411.9,430.2] Y[-3.4,78.5] Z[-40.6,42.2]. Head(_0038_Orange-2,dua,dua_1) at X[-345.7,-302.4].',
-  },
 
   // Player car (pedrosoandre/carros CC BY 4.0). Traffic, boats, floatplane and people load through fleet.ts / people.ts
   hondaCity: {
@@ -79,28 +68,6 @@ export const MODEL_MANIFEST = {
 
   // Aircraft (amvlab/aircraft-models CC BY 4.0 + gods-eye-view MIT)
 
-  a320: {
-    url: './models/aircraft/A320_nologo.glb',
-    rotateY: Math.PI / 2, // nose +X, tail -X
-    targetLength: 37.6,
-    paintMaterials: ['01 - Default'],
-    license: 'CC-BY-4.0',
-  },
-  b737: {
-    url: './models/aircraft/B737_nologo.glb',
-    rotateY: Math.PI / 2, // nose +X, tail -X
-    targetLength: 37.8,
-    paintMaterials: ['07 - Default'],
-    license: 'CC-BY-4.0',
-  },
-  at72: {
-    url: './models/aircraft/at72.glb',
-    rotateY: -Math.PI / 2, // nose -X, tail +X
-    targetLength: 27.2,
-    paintMaterials: ['at72_mat'],
-    license: 'MIT',
-    notes: 'ATR-72 Vietnam domestic turboprop.',
-  },
 
   // Characters (Quaternius CC0-1.0, beachgoers)
 
@@ -131,54 +98,11 @@ export const MODEL_MANIFEST = {
   },
 
   // Props (ToxSam CC0-1.0 + Quaternius CC0-1.0 + Kenney CC0-1.0)
-  bellStructure: {
-    url: './models/props/BellStructure.glb',
-    rotateY: 0,
-    targetHeight: 4.5,
-    license: 'CC0-1.0',
-    notes: 'Lunar Year bell pavilion frame for Linh Ứng Pagoda.',
-  },
-  lamp01: {
-    url: './models/props/Lamp01.glb',
-    rotateY: 0,
-    targetHeight: 1.85,
-    emissiveMaterials: ['AlphaTrim01'],
-    license: 'CC0-1.0',
-    notes: 'Ornate Lunar Year lantern for pagoda & riverside.',
-  },
-  streetlightSingle: {
-    url: './models/props/Streetlight_Single.glb',
-    rotateY: 0,
-    targetHeight: 8.5,
-    emissiveMaterials: ['Light'],
-    license: 'CC0-1.0',
-  },
-  trafficLight: {
-    url: './models/props/TrafficLight.glb',
-    rotateY: 0,
-    targetHeight: 6.0,
-    emissiveMaterials: ['Green.003', 'Yellow.001', 'Red.002'],
-    license: 'CC0-1.0',
-  },
-  loungeChair: {
-    url: './models/props/loungeChair.glb',
-    rotateY: 0,
-    targetLength: 1.9,
-    license: 'CC0-1.0',
-    notes: 'Raw GLB uses KHR_materials_unlit; instantiateModel auto-converts to MeshStandardMaterial.',
-  },
   parasol: {
     url: './models/props/detail-parasol-a.glb',
     rotateY: 0,
     targetHeight: 2.6,
     license: 'CC0-1.0',
-  },
-  chair: {
-    url: './models/props/chair.glb',
-    rotateY: 0,
-    targetHeight: 0.85,
-    license: 'CC0-1.0',
-    notes: 'Raw GLB uses KHR_materials_unlit; instantiateModel auto-converts to MeshStandardMaterial.',
   },
 } satisfies Record<string, ModelManifestEntry>;
 

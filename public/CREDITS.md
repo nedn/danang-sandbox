@@ -10,7 +10,6 @@ Draco WebAssembly decoder files under `public/draco/` are copied from `three` (`
 
 | File | Model | Author / Source | License | Modifications |
 |---|---|---|---|---|
-| `models/landmarks/dragon_bridge.glb` | Dragon Bridge (Cầu Rồng, Da Nang) | [3D Model Repository #22/2](https://3dmr.eu/model/22) | **CC0 1.0 Public Domain** | Joined SketchUp primitives (285 → 12 draw calls), welded split face normals on dragon body/head, simplified (76.3k → 41.6k tris), smooth vertex normals, Meshopt compressed. All original material names preserved. |
 
 ### Procedural landmark techniques (code ports, no model files)
 
@@ -18,7 +17,8 @@ Draco WebAssembly decoder files under `public/draco/` are copied from `three` (`
 |---|---|---|---|---|
 | `src/landmarks/gothicKit.ts` (Da Nang Cathedral, Admin Center, Sun Wheel masonry) | [Token-Gremlin/gremlin-church](https://github.com/Token-Gremlin/gremlin-church) | Token Gremlin | **MIT** | Two-centred arch, polygonal lathe and rose tracery helpers ported to TypeScript and simplified. |
 | `src/landmarks/AdminCenter.ts` curtain-wall shader | [codedgar/three-fenestra](https://github.com/codedgar/three-fenestra) | Edgar Perez | **MIT** | Window hash, warm/cool lamp mix and room-box march adapted to a curved facade, without room textures. |
-`dragon_bridge.glb` is no longer loaded by the game. The Dragon Bridge sculpture (`src/landmarks/dragonSculpture.ts`) and the Han River, Trần Thị Lý and Thuận Phước bridges are original procedural models; photographs on Wikimedia Commons were used only as visual reference, and no photo or third-party model data is included.
+The Dragon Bridge sculpture (`src/landmarks/dragonSculpture.ts`) and the Han River, Trần Thị Lý and Thuận Phước bridges are original procedural models; photographs on Wikimedia Commons were used only as visual reference, and no photo or third-party model data is included.
+
 ### Lady Buddha, Linh Ứng Pagoda & Dragon-Carp Sculptures
 
 Sketchfab originals retrieved through the [Objaverse](https://huggingface.co/datasets/allenai/objaverse) mirror; baked with [`scripts/sculpt/build.mjs`](../scripts/sculpt/build.mjs). All are adapted works.
@@ -77,9 +77,6 @@ City bus, cyclo, taxi signs, dragon-boat hulls and basket boats are original pro
 | File | Model | Author / Source | License | Modifications |
 |---|---|---|---|---|
 | `models/aircraft/seaplane.glb` | Cessna L19 - O1 with floats | helijah, https://sketchfab.com/3d-models/0dc504d11c284f648d93efd6b0e8495b | **CC BY 4.0** | Repainted white / blue, military markings removed, simplified, propeller separated. |
-| `models/aircraft/A320_nologo.glb` | Airbus A320 (logo-free) | [amvlab/aircraft-models](https://github.com/amvlab/aircraft-models) | **CC BY 4.0** | Deduped, pruned, Meshopt compressed. |
-| `models/aircraft/B737_nologo.glb` | Boeing 737 (logo-free) | [amvlab/aircraft-models](https://github.com/amvlab/aircraft-models) | **CC BY 4.0** | Deduped, pruned, Meshopt compressed. |
-| `models/aircraft/at72.glb` | ATR-72 Turboprop | [bilawalsidhu/gods-eye-view](https://github.com/bilawalsidhu/gods-eye-view) | **MIT** | Deduped, pruned, Meshopt compressed. |
 
 Airport terminals, airliners, ground equipment, beach furniture and basket-boat layout (`src/landmarks/Airport*.ts`, `Airfield.ts`, `AirlinerModel.ts`, `GroundVehicles.ts`, `BeachScene.ts`) are original procedural models with invented liveries; terminal footprints come from OpenStreetMap (ODbL).
 
@@ -116,13 +113,7 @@ Reduced to 43 bones, one atlas (WebP) and two or three detail levels; clothing r
 
 | File | Model | Author / Source | License | Modifications |
 |---|---|---|---|---|
-| `models/props/BellStructure.glb` | Lunar Year Bell Structure | Polygonal Mind via [ToxSam/cc0-models-Polygonal-Mind](https://github.com/ToxSam/cc0-models-Polygonal-Mind) | **CC0 1.0 Public Domain** | Textures compressed to JPEG (1.2 MB → 101 KB), Meshopt compressed. |
-| `models/props/Lamp01.glb` | Lunar Year Lantern (`Lamp01`) | Polygonal Mind via [ToxSam/cc0-models-Polygonal-Mind](https://github.com/ToxSam/cc0-models-Polygonal-Mind) | **CC0 1.0 Public Domain** | Textures compressed (465 KB → 52 KB), alpha preserved on `AlphaTrim01`, Meshopt compressed. |
-| `models/props/Streetlight_Single.glb` | Modular Streets — Single Streetlight | [@Quaternius](https://quaternius.com) via [trebeljahr/quaternius-showcase](https://github.com/trebeljahr/quaternius-showcase) | **CC0 1.0 Public Domain** | Deduped, pruned, Meshopt compressed. |
-| `models/props/TrafficLight.glb` | Modular Streets — Traffic Light | [@Quaternius](https://quaternius.com) via [trebeljahr/quaternius-showcase](https://github.com/trebeljahr/quaternius-showcase) | **CC0 1.0 Public Domain** | Deduped, pruned, Meshopt compressed. |
-| `models/props/loungeChair.glb` | Furniture Kit — Lounge Chair | [Kenney](https://kenney.nl) via [shorepine/kenney](https://github.com/shorepine/kenney) | **CC0 1.0 Public Domain** | Meshopt compressed. Auto-converted from `KHR_materials_unlit` to PBR at load time. |
 | `models/props/detail-parasol-a.glb` | City Commercial — Parasol A | [Kenney](https://kenney.nl) via [shorepine/kenney](https://github.com/shorepine/kenney) | **CC0 1.0 Public Domain** | Embedded `Textures/colormap.png`, Meshopt compressed. |
-| `models/props/chair.glb` | Furniture Kit — Chair | [Kenney](https://kenney.nl) via [shorepine/kenney](https://github.com/shorepine/kenney) | **CC0 1.0 Public Domain** | Meshopt compressed. Auto-converted from `KHR_materials_unlit` to PBR at load time. |
 
 ---
 
