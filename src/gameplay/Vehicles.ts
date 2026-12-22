@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import type { TravelMode } from '../core/types';
+import * as M from '../render/models';
 
 export interface VehicleUpdateParams {
   dt: number;
@@ -26,7 +27,7 @@ interface Particle {
 }
 
 /**
- * Low-poly stylized 3D player avatar & vehicles for all 5 Da Nang travel modes.
+ * Lofted PBR player avatar & vehicles for all 5 Da Nang travel modes.
  * Local mesh forward convention: -Z = forward, +X = right, +Y = up.
  */
 export class Vehicles {
@@ -48,15 +49,11 @@ export class Vehicles {
   // Motorbike parts
   private bikeWheels: THREE.Object3D[] = [];
   private bikeFrontFork!: THREE.Group;
-  private bikeHeadlightMat!: THREE.MeshStandardMaterial;
-  private bikeTaillightMat!: THREE.MeshStandardMaterial;
   private bikeSpotLight!: THREE.SpotLight;
 
   // Car parts
   private carWheels: THREE.Object3D[] = [];
   private carFrontWheels: THREE.Group[] = [];
-  private carHeadlightMat!: THREE.MeshStandardMaterial;
-  private carTaillightMat!: THREE.MeshStandardMaterial;
   private carSpotLight!: THREE.SpotLight;
 
   // Boat parts
@@ -192,8 +189,11 @@ export class Vehicles {
       if (moveFactor > 0.05 && grounded) {
         this.walkCycle += dt * (4.5 + absSpeed * 1.45);
         const swing = Math.sin(this.walkCycle) * 0.65 * moveFactor;
-        this.walkLeftLeg.rotation.x = swing;
-        this.walkRightLeg.rotation.x = -swing;
+        this.walkLeftLeg.rotation.x = swing + 0.08;
+        this.walkRightLeg.rotation.x = -swing + 0.08;
+        const c = Math.cos(this.walkCycle);
+        this.walkLeftKnee.rotation.x = -(0.12 + Math.max(0, c) * 1.0) * moveFactor;
+        this.walkRightKnee.rotation.x = -(0.12 + Math.max(0, -c) * 1.0) * moveFactor;
         this.walkLeftArm.rotation.x = -swing * 0.85;
         this.walkRightArm.rotation.x = swing * 0.85;
         this.walkBody.position.y = Math.abs(Math.sin(this.walkCycle)) * 0.07 * moveFactor;
@@ -204,11 +204,13 @@ export class Vehicles {
         this.walkRightArm.rotation.x = -0.6;
         this.walkBody.position.y = 0;
       } else {
+        this.walkLeftKnee.rotation.x *= 0.85;
+        this.walkRightKnee.rotation.x *= 0.85;
         this.walkLeftLeg.rotation.x *= 0.85;
         this.walkRightLeg.rotation.x *= 0.85;
         this.walkLeftArm.rotation.x *= 0.85;
         this.walkRightArm.rotation.x *= 0.85;
-        this.walkBody.position.y = Math.sin(elapsed * 2.5) * 0.025;
+        this.walkBody.position.y = Math.sin(elapsed * 2.0) * 0.004;
       }
     }
 
@@ -217,18 +219,18 @@ export class Vehicles {
       for (const w of this.bikeWheels) w.rotation.x -= wheelSpin;
       this.bikeFrontFork.rotation.y = -steerInput * 0.34;
       const headIntensity = 0.35 + nightFactor * 2.6;
-      this.bikeHeadlightMat.emissiveIntensity = headIntensity;
-      this.bikeTaillightMat.emissiveIntensity = (braking ? 3.2 : 0.7) + nightFactor * 1.4;
-      this.bikeSpotLight.intensity = nightFactor * 22;
+      this.lights.bike!.uHead.value = headIntensity * 5;
+      this.lights.bike!.uTail.value = (braking ? 9 : 0.6) + nightFactor * 2.5;
+      this.bikeSpotLight.intensity = nightFactor * 26;
     }
 
     if (this.activeMode === 'car') {
       const wheelSpin = (speed * dt) / 0.34;
       for (const w of this.carWheels) w.rotation.x -= wheelSpin;
       for (const fw of this.carFrontWheels) fw.rotation.y = -steerInput * 0.42;
-      this.carHeadlightMat.emissiveIntensity = 0.4 + nightFactor * 2.8;
-      this.carTaillightMat.emissiveIntensity = (braking ? 3.8 : 0.75) + nightFactor * 1.6;
-      this.carSpotLight.intensity = nightFactor * 36;
+      this.lights.car!.uHead.value = 0.6 + nightFactor * 12;
+      this.lights.car!.uTail.value = (braking ? 11 : 0.3) + nightFactor * 2.6;
+      this.carSpotLight.intensity = nightFactor * 44;
     }
 
     if (this.activeMode === 'boat') {
@@ -359,338 +361,98 @@ export class Vehicles {
   // Stylized Low-Poly Model Builders
   // ---------------------------------------------------------------------------
 
+  private readonly lights = {
+    bike: null as M.ModelUniforms | null,
+    car: null as M.ModelUniforms | null,
+    boat: null as M.ModelUniforms | null,
+  };
+  private walkLeftKnee!: THREE.Group;
+  private walkRightKnee!: THREE.Group;
+
+  private static mesh(geo: THREE.BufferGeometry, mat: THREE.Material): THREE.Mesh {
+    const m = new THREE.Mesh(geo, mat);
+    m.castShadow = m.receiveShadow = true;
+    return m;
+  }
+
   private buildWalker(): THREE.Group {
     const g = new THREE.Group();
     this.walkBody = new THREE.Group();
     g.add(this.walkBody);
-
-    const skinMat = new THREE.MeshStandardMaterial({ color: 0xf1c7a5, roughness: 0.7 });
-    const shirtMat = new THREE.MeshStandardMaterial({ color: 0x0ea5a4, roughness: 0.65 }); // coastal teal shirt
-    const pantsMat = new THREE.MeshStandardMaterial({ color: 0x263242, roughness: 0.8 });
-    const shoeMat = new THREE.MeshStandardMaterial({ color: 0xf5f5f5, roughness: 0.5 });
-    const packMat = new THREE.MeshStandardMaterial({ color: 0xe67e22, roughness: 0.7 });
-    const nonLaMat = new THREE.MeshStandardMaterial({ color: 0xe8c98e, roughness: 0.85, side: THREE.DoubleSide });
-
-    // Torso
-    const torso = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.56, 0.26), shirtMat);
-    torso.position.y = 1.12;
-    torso.castShadow = true;
-    this.walkBody.add(torso);
-
-    // Backpack
-    const pack = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.42, 0.16), packMat);
-    pack.position.set(0, 1.14, 0.2);
-    pack.castShadow = true;
-    this.walkBody.add(pack);
-
-    // Head
-    const head = new THREE.Mesh(new THREE.SphereGeometry(0.18, 12, 10), skinMat);
-    head.position.y = 1.56;
-    head.castShadow = true;
-    this.walkBody.add(head);
-
-    // Iconic Vietnamese Nón Lá (conical hat)
-    const hat = new THREE.Mesh(new THREE.ConeGeometry(0.44, 0.22, 18, 1, true), nonLaMat);
-    hat.position.y = 1.72;
-    hat.castShadow = true;
-    this.walkBody.add(hat);
-    const hatBand = new THREE.Mesh(new THREE.TorusGeometry(0.19, 0.018, 6, 16), packMat);
-    hatBand.rotation.x = Math.PI / 2;
-    hatBand.position.y = 1.63;
-    this.walkBody.add(hatBand);
-
-    // Legs
-    const makeLeg = (x: number): THREE.Group => {
-      const pivot = new THREE.Group();
-      pivot.position.set(x, 0.84, 0);
-      const leg = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.72, 0.18), pantsMat);
-      leg.position.y = -0.36;
-      leg.castShadow = true;
-      pivot.add(leg);
-      const shoe = new THREE.Mesh(new THREE.BoxGeometry(0.17, 0.11, 0.26), shoeMat);
-      shoe.position.set(0, -0.78, -0.04);
-      shoe.castShadow = true;
-      pivot.add(shoe);
-      return pivot;
+    const { mat } = M.createModelMaterial({ paint: new THREE.Color('#c9c4b6') }); // sun-faded linen shirt
+    const h = M.human({ hat: 'nonla', pack: true });
+    this.walkBody.add(Vehicles.mesh(h.torso, mat));
+    const leg = (x: number): [THREE.Group, THREE.Group] => {
+      const hip = new THREE.Group();
+      hip.position.set(x, 0.9, 0);
+      hip.add(Vehicles.mesh(h.thigh, mat));
+      const knee = new THREE.Group();
+      knee.position.set(0, -0.42, -0.012);
+      knee.add(Vehicles.mesh(h.shin, mat));
+      hip.add(knee);
+      this.walkBody.add(hip);
+      return [hip, knee];
     };
-    this.walkLeftLeg = makeLeg(-0.13);
-    this.walkRightLeg = makeLeg(0.13);
-    this.walkBody.add(this.walkLeftLeg, this.walkRightLeg);
-
-    // Arms
-    const makeArm = (x: number): THREE.Group => {
-      const pivot = new THREE.Group();
-      pivot.position.set(x, 1.34, 0);
-      const arm = new THREE.Mesh(new THREE.BoxGeometry(0.13, 0.52, 0.14), shirtMat);
-      arm.position.y = -0.24;
-      arm.castShadow = true;
-      pivot.add(arm);
-      const hand = new THREE.Mesh(new THREE.SphereGeometry(0.065, 8, 8), skinMat);
-      hand.position.y = -0.52;
-      pivot.add(hand);
-      return pivot;
+    [this.walkLeftLeg, this.walkLeftKnee] = leg(-0.088);
+    [this.walkRightLeg, this.walkRightKnee] = leg(0.088);
+    const arm = (x: number): THREE.Group => {
+      const p = new THREE.Group();
+      p.position.set(x, 1.385, 0);
+      p.rotation.z = Math.sign(x) * 0.1;
+      p.add(Vehicles.mesh(h.arm, mat));
+      this.walkBody.add(p);
+      return p;
     };
-    this.walkLeftArm = makeArm(-0.31);
-    this.walkRightArm = makeArm(0.31);
-    this.walkBody.add(this.walkLeftArm, this.walkRightArm);
-
+    this.walkLeftArm = arm(-0.192);
+    this.walkRightArm = arm(0.192);
     return g;
   }
 
   private buildMotorbike(): THREE.Group {
     const g = new THREE.Group();
-
-    const bodyMat = new THREE.MeshStandardMaterial({ color: 0xe53935, roughness: 0.28, metalness: 0.35 }); // sporty Saigon/Da Nang red scooter
-    const creamMat = new THREE.MeshStandardMaterial({ color: 0xf7efe1, roughness: 0.45 });
-    const chromeMat = new THREE.MeshStandardMaterial({ color: 0xd9e1e8, roughness: 0.22, metalness: 0.85 });
-    const darkMat = new THREE.MeshStandardMaterial({ color: 0x1e242b, roughness: 0.85 });
-    const seatMat = new THREE.MeshStandardMaterial({ color: 0x5c3a21, roughness: 0.8 });
-    this.bikeHeadlightMat = new THREE.MeshStandardMaterial({
-      color: 0xfff8dc,
-      emissive: 0xffe4a0,
-      emissiveIntensity: 0.6,
-    });
-    this.bikeTaillightMat = new THREE.MeshStandardMaterial({
-      color: 0xff2b2b,
-      emissive: 0xff1e1e,
-      emissiveIntensity: 0.8,
-    });
-
-    // Main scooter chassis / rear deck
-    const rearBody = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.38, 1.05), bodyMat);
-    rearBody.position.set(0, 0.56, 0.32);
-    rearBody.castShadow = true;
-    g.add(rearBody);
-
-    // Rounded Vespa-style side panels
-    for (const side of [-1, 1]) {
-      const panel = new THREE.Mesh(new THREE.SphereGeometry(0.28, 10, 8), bodyMat);
-      panel.scale.set(0.55, 0.72, 1.5);
-      panel.position.set(side * 0.21, 0.54, 0.38);
-      panel.castShadow = true;
-      g.add(panel);
-    }
-
-    // Floorboard
-    const floor = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.1, 0.68), darkMat);
-    floor.position.set(0, 0.36, -0.15);
-    g.add(floor);
-
-    // Brown leather seat
-    const seat = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.13, 0.78), seatMat);
-    seat.position.set(0, 0.81, 0.25);
-    seat.castShadow = true;
-    g.add(seat);
-
-    // Exhaust pipe
-    const exhaust = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.055, 0.78, 8), chromeMat);
-    exhaust.rotation.x = Math.PI / 2 - 0.1;
-    exhaust.position.set(0.28, 0.36, 0.52);
-    g.add(exhaust);
-
-    // Taillight
-    const tail = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.09, 0.08), this.bikeTaillightMat);
-    tail.position.set(0, 0.68, 0.86);
-    g.add(tail);
-
-    // Rear wheel
-    const wheelGeo = new THREE.TorusGeometry(0.23, 0.075, 8, 16);
-    wheelGeo.rotateY(Math.PI / 2);
-    const rimGeo = new THREE.CylinderGeometry(0.15, 0.15, 0.09, 10);
-    rimGeo.rotateZ(Math.PI / 2);
-    const makeWheel = (): THREE.Group => {
-      const wg = new THREE.Group();
-      const tire = new THREE.Mesh(wheelGeo, darkMat);
-      tire.castShadow = true;
-      const rim = new THREE.Mesh(rimGeo, chromeMat);
-      wg.add(tire, rim);
-      return wg;
-    };
-    const rearWheel = makeWheel();
-    rearWheel.position.set(0, 0.28, 0.66);
-    g.add(rearWheel);
-    this.bikeWheels.push(rearWheel);
-
-    // Steerable front fork + shield + headlight + handlebars
+    const { mat, uniforms } = M.createModelMaterial({ paint: new THREE.Color('#8f0d0f') });
+    this.lights.bike = uniforms;
+    const s = M.scooter();
+    g.add(Vehicles.mesh(s.body, mat));
     this.bikeFrontFork = new THREE.Group();
-    this.bikeFrontFork.position.set(0, 0.32, -0.58);
-    g.add(this.bikeFrontFork);
+    this.bikeFrontFork.position.set(...M.SCOOTER_FORK);
+    this.bikeFrontFork.add(Vehicles.mesh(s.fork, mat));
+    const front = Vehicles.mesh(s.wheel, mat);
+    this.bikeFrontFork.add(front);
+    const rear = Vehicles.mesh(s.wheel, mat);
+    rear.position.set(...M.SCOOTER_REAR);
+    g.add(this.bikeFrontFork, rear);
+    this.bikeWheels.push(front, rear);
+    const jacket = M.createModelMaterial({ paint: new THREE.Color('#2f4a52') });
+    g.add(Vehicles.mesh(M.rider({ hat: 'helmet', pants: 0x232a35 }), jacket.mat));
 
-    const frontWheel = makeWheel();
-    frontWheel.position.set(0, -0.04, -0.06);
-    this.bikeFrontFork.add(frontWheel);
-    this.bikeWheels.push(frontWheel);
-
-    const shield = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.66, 0.18), creamMat);
-    shield.position.set(0, 0.42, 0.1);
-    shield.rotation.x = 0.22;
-    shield.castShadow = true;
-    this.bikeFrontFork.add(shield);
-
-    const fender = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.14, 0.4), bodyMat);
-    fender.position.set(0, 0.24, -0.06);
-    this.bikeFrontFork.add(fender);
-
-    const bar = new THREE.Mesh(new THREE.CylinderGeometry(0.028, 0.028, 0.72, 8), chromeMat);
-    bar.rotation.z = Math.PI / 2;
-    bar.position.set(0, 0.84, 0.14);
-    this.bikeFrontFork.add(bar);
-
-    const headPod = new THREE.Mesh(new THREE.SphereGeometry(0.11, 10, 8), bodyMat);
-    headPod.position.set(0, 0.84, 0.04);
-    this.bikeFrontFork.add(headPod);
-
-    const headlight = new THREE.Mesh(new THREE.CircleGeometry(0.085, 12), this.bikeHeadlightMat);
-    headlight.position.set(0, 0.84, -0.075);
-    headlight.rotation.y = Math.PI;
-    this.bikeFrontFork.add(headlight);
-
-    // Side mirrors
-    for (const side of [-1, 1]) {
-      const mirror = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.07, 0.03), chromeMat);
-      mirror.position.set(side * 0.34, 1.0, 0.12);
-      this.bikeFrontFork.add(mirror);
-    }
-
-    // Rider with teal jacket & golden helmet
-    const riderShirt = new THREE.MeshStandardMaterial({ color: 0x0ea5a4, roughness: 0.65 });
-    const riderPants = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.8 });
-    const helmetMat = new THREE.MeshStandardMaterial({ color: 0xf5b700, roughness: 0.25, metalness: 0.2 });
-
-    const rTorso = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.52, 0.24), riderShirt);
-    rTorso.position.set(0, 1.15, 0.22);
-    rTorso.rotation.x = -0.18;
-    rTorso.castShadow = true;
-    g.add(rTorso);
-
-    const rHead = new THREE.Mesh(new THREE.SphereGeometry(0.175, 12, 10), helmetMat);
-    rHead.position.set(0, 1.56, 0.14);
-    rHead.castShadow = true;
-    g.add(rHead);
-
-    const visor = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.08, 0.1), darkMat);
-    visor.position.set(0, 1.55, -0.01);
-    g.add(visor);
-
-    for (const side of [-1, 1]) {
-      const leg = new THREE.Mesh(new THREE.BoxGeometry(0.13, 0.44, 0.14), riderPants);
-      leg.position.set(side * 0.2, 0.64, 0.02);
-      leg.rotation.x = 0.55;
-      g.add(leg);
-      const arm = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.48, 0.11), riderShirt);
-      arm.position.set(side * 0.24, 1.18, -0.08);
-      arm.rotation.x = 1.15;
-      g.add(arm);
-    }
-
-    // Night headlight spot
-    this.bikeSpotLight = new THREE.SpotLight(0xffe9b0, 0, 55, Math.PI / 5, 0.55, 1.3);
-    this.bikeSpotLight.position.set(0, 1.15, -0.7);
-    this.bikeSpotLight.target.position.set(0, 0.0, -16);
+    this.bikeSpotLight = new THREE.SpotLight(0xffe2b0, 0, 70, Math.PI / 6.5, 0.8, 1.2);
+    this.bikeSpotLight.position.set(0, 1.0, -0.75);
+    this.bikeSpotLight.target.position.set(0, -0.6, -16);
     g.add(this.bikeSpotLight, this.bikeSpotLight.target);
-
     return g;
   }
 
   private buildCar(): THREE.Group {
     const g = new THREE.Group();
-
-    const bodyMat = new THREE.MeshStandardMaterial({ color: 0xf7b801, roughness: 0.25, metalness: 0.45 }); // vibrant Da Nang taxi gold-yellow
-    const cabinMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.12, metalness: 0.75 });
-    const trimMat = new THREE.MeshStandardMaterial({ color: 0x1f2933, roughness: 0.8 });
-    const chromeMat = new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.2, metalness: 0.9 });
-    this.carHeadlightMat = new THREE.MeshStandardMaterial({
-      color: 0xffffff,
-      emissive: 0xffe9b5,
-      emissiveIntensity: 0.6,
-    });
-    this.carTaillightMat = new THREE.MeshStandardMaterial({
-      color: 0xff2b2b,
-      emissive: 0xff1111,
-      emissiveIntensity: 0.8,
-    });
-
-    // Lower body
-    const base = new THREE.Mesh(new THREE.BoxGeometry(1.86, 0.62, 4.15), bodyMat);
-    base.position.set(0, 0.62, 0);
-    base.castShadow = true;
-    base.receiveShadow = true;
-    g.add(base);
-
-    // Front hood slope
-    const hood = new THREE.Mesh(new THREE.BoxGeometry(1.82, 0.16, 1.1), bodyMat);
-    hood.position.set(0, 0.94, -1.32);
-    hood.rotation.x = 0.08;
-    g.add(hood);
-
-    // Cabin / greenhouse
-    const cabin = new THREE.Mesh(new THREE.BoxGeometry(1.62, 0.58, 2.2), cabinMat);
-    cabin.position.set(0, 1.2, 0.18);
-    cabin.castShadow = true;
-    g.add(cabin);
-
-    // Roof cap
-    const roof = new THREE.Mesh(new THREE.BoxGeometry(1.56, 0.1, 1.85), bodyMat);
-    roof.position.set(0, 1.5, 0.22);
-    roof.castShadow = true;
-    g.add(roof);
-
-    // Taxi / sporty roof sign
-    const sign = new THREE.Mesh(
-      new THREE.BoxGeometry(0.62, 0.14, 0.22),
-      new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: 0xffd166, emissiveIntensity: 0.5 })
-    );
-    sign.position.set(0, 1.61, 0.05);
-    g.add(sign);
-
-    // Bumpers
-    const frontBumper = new THREE.Mesh(new THREE.BoxGeometry(1.92, 0.22, 0.18), trimMat);
-    frontBumper.position.set(0, 0.4, -2.06);
-    const rearBumper = new THREE.Mesh(new THREE.BoxGeometry(1.92, 0.22, 0.18), trimMat);
-    rearBumper.position.set(0, 0.4, 2.06);
-    g.add(frontBumper, rearBumper);
-
-    // Headlights & Taillights
-    for (const side of [-1, 1]) {
-      const hl = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.15, 0.08), this.carHeadlightMat);
-      hl.position.set(side * 0.64, 0.72, -2.06);
-      const tl = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.15, 0.08), this.carTaillightMat);
-      tl.position.set(side * 0.62, 0.74, 2.06);
-      g.add(hl, tl);
-    }
-
-    // 4 wheels
-    const tireGeo = new THREE.CylinderGeometry(0.34, 0.34, 0.24, 14);
-    tireGeo.rotateZ(Math.PI / 2);
-    const rimGeo = new THREE.CylinderGeometry(0.2, 0.2, 0.26, 8);
-    rimGeo.rotateZ(Math.PI / 2);
-
-    const wheelCoords: [number, number, boolean][] = [
-      [-0.92, -1.32, true],
-      [0.92, -1.32, true],
-      [-0.92, 1.32, false],
-      [0.92, 1.32, false],
-    ];
-    for (const [wx, wz, isFront] of wheelCoords) {
+    const { mat, uniforms } = M.createModelMaterial({ car: true, paint: new THREE.Color('#6e0b10') }); // deep metallic red
+    this.lights.car = uniforms;
+    g.add(Vehicles.mesh(M.carBody(), mat));
+    const wm = M.createModelMaterial().mat;
+    const wg = M.wheel(0.335, 0.225, 10);
+    M.CAR_WHEELS.forEach((p, i) => {
       const pivot = new THREE.Group();
-      pivot.position.set(wx, 0.34, wz);
-      const wheel = new THREE.Group();
-      const tire = new THREE.Mesh(tireGeo, trimMat);
-      tire.castShadow = true;
-      const rim = new THREE.Mesh(rimGeo, chromeMat);
-      wheel.add(tire, rim);
-      pivot.add(wheel);
+      pivot.position.set(...p);
+      const w = Vehicles.mesh(wg, wm);
+      pivot.add(w);
       g.add(pivot);
-      this.carWheels.push(wheel);
-      if (isFront) this.carFrontWheels.push(pivot);
-    }
-
-    // Dual headlights beam
-    this.carSpotLight = new THREE.SpotLight(0xfff0cc, 0, 80, Math.PI / 4.5, 0.55, 1.2);
-    this.carSpotLight.position.set(0, 0.85, -2.1);
-    this.carSpotLight.target.position.set(0, 0.0, -24);
+      this.carWheels.push(w);
+      if (i < 2) this.carFrontWheels.push(pivot);
+    });
+    this.carSpotLight = new THREE.SpotLight(0xfff0d8, 0, 110, Math.PI / 5.5, 0.75, 1.15);
+    this.carSpotLight.position.set(0, 0.72, -2.2);
+    this.carSpotLight.target.position.set(0, -0.6, -24);
     g.add(this.carSpotLight, this.carSpotLight.target);
-
     return g;
   }
 
@@ -698,195 +460,50 @@ export class Vehicles {
     const g = new THREE.Group();
     this.boatHullGroup = new THREE.Group();
     g.add(this.boatHullGroup);
-
-    const hullMat = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.28, metalness: 0.15 });
-    const trimMat = new THREE.MeshStandardMaterial({ color: 0xd97706, roughness: 0.35, metalness: 0.5 }); // golden dragon trim
-    const deckMat = new THREE.MeshStandardMaterial({ color: 0x0f766e, roughness: 0.55 });
-    const glassMat = new THREE.MeshStandardMaterial({ color: 0x0ea5e9, roughness: 0.1, metalness: 0.75, transparent: true, opacity: 0.78 });
-    const darkMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.75 });
-    this.boatLightMat = new THREE.MeshStandardMaterial({
-      color: 0xffdf7e,
-      emissive: 0xffb703,
-      emissiveIntensity: 0.9,
-    });
-
-    // Main hull
-    const hull = new THREE.Mesh(new THREE.BoxGeometry(2.2, 0.68, 4.4), hullMat);
-    hull.position.set(0, 0.34, 0.3);
-    hull.castShadow = true;
+    const { mat } = M.createModelMaterial({ paint: new THREE.Color('#e9eaea') });
+    const hull = Vehicles.mesh(M.speedboat(), mat);
+    hull.position.y = -0.12;
     this.boatHullGroup.add(hull);
-
-    // Pointed bow
-    const bow = new THREE.Mesh(new THREE.ConeGeometry(1.55, 2.1, 4), hullMat);
-    bow.rotation.x = -Math.PI / 2;
-    bow.rotation.y = Math.PI / 4;
-    bow.scale.set(1.0, 1.0, 0.44);
-    bow.position.set(0, 0.34, -2.9);
-    bow.castShadow = true;
-    this.boatHullGroup.add(bow);
-
-    // Golden dragon bow ornament / trim strip
-    const stripe = new THREE.Mesh(new THREE.BoxGeometry(2.3, 0.12, 4.45), trimMat);
-    stripe.position.set(0, 0.56, 0.3);
-    this.boatHullGroup.add(stripe);
-
-    const dragonHead = new THREE.Mesh(new THREE.ConeGeometry(0.18, 0.85, 6), trimMat);
-    dragonHead.rotation.x = -Math.PI / 2 + 0.5;
-    dragonHead.position.set(0, 0.9, -3.75);
-    this.boatHullGroup.add(dragonHead);
-
-    // Teal deck & cockpit
-    const deck = new THREE.Mesh(new THREE.BoxGeometry(1.88, 0.12, 3.8), deckMat);
-    deck.position.set(0, 0.7, 0.25);
-    this.boatHullGroup.add(deck);
-
-    const windshield = new THREE.Mesh(new THREE.BoxGeometry(1.78, 0.52, 0.72), glassMat);
-    windshield.position.set(0, 0.98, -0.55);
-    windshield.rotation.x = -0.35;
-    this.boatHullGroup.add(windshield);
-
-    const cabinRoof = new THREE.Mesh(new THREE.BoxGeometry(1.5, 0.12, 1.5), hullMat);
-    cabinRoof.position.set(0, 1.48, 0.25);
-    this.boatHullGroup.add(cabinRoof);
-
-    // Lantern / running light on roof
-    const beacon = new THREE.Mesh(new THREE.SphereGeometry(0.12, 8, 8), this.boatLightMat);
-    beacon.position.set(0, 1.62, 0.25);
-    this.boatHullGroup.add(beacon);
-
-    // Rear outboard motor + steering rudder
-    const motor = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.85, 0.52), darkMat);
-    motor.position.set(0, 0.62, 2.68);
-    this.boatHullGroup.add(motor);
-
+    const pilot = Vehicles.mesh(M.rider({ hat: 'none', pants: 0x9c8f78 }), M.createModelMaterial({ paint: new THREE.Color('#d9dcd8') }).mat);
+    pilot.position.set(0.4, 0.26, 0.18);
+    this.boatHullGroup.add(pilot);
+    this.boatLightMat = new THREE.MeshStandardMaterial({ color: 0xfff0d0, emissive: 0xffd9a0, emissiveIntensity: 0.5 });
+    const lamp = new THREE.Mesh(new THREE.SphereGeometry(0.05, 12, 10), this.boatLightMat);
+    lamp.position.set(0, 1.62, 2.35);
+    this.boatHullGroup.add(lamp);
+    const steel = new THREE.MeshStandardMaterial({ color: 0xc9ced3, metalness: 1, roughness: 0.25 });
+    const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.014, 0.014, 0.7, 8), steel);
+    mast.position.set(0, 1.25, 2.35);
+    this.boatHullGroup.add(mast);
     this.boatRudder = new THREE.Group();
-    this.boatRudder.position.set(0, 0.08, 2.8);
-    const blade = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.55, 0.42), trimMat);
-    blade.position.y = -0.1;
-    this.boatRudder.add(blade);
-
-    this.boatProp = new THREE.Mesh(new THREE.BoxGeometry(0.48, 0.1, 0.06), trimMat);
-    this.boatProp.position.set(0, -0.15, 0.26);
+    this.boatRudder.position.set(0, 0.0, 2.95);
+    this.boatProp = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.09, 0.03), steel);
     this.boatRudder.add(this.boatProp);
     this.boatHullGroup.add(this.boatRudder);
-
     return g;
   }
 
   private buildPlane(): THREE.Group {
     const g = new THREE.Group();
-
-    const bodyMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.25, metalness: 0.25 });
-    const accentMat = new THREE.MeshStandardMaterial({ color: 0x0284c7, roughness: 0.35, metalness: 0.35 }); // East Sea sky blue
-    const goldMat = new THREE.MeshStandardMaterial({ color: 0xf59e0b, roughness: 0.3, metalness: 0.6 });
-    const glassMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.12, metalness: 0.85 });
-    const darkMat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.7 });
-
-    // Fuselage
-    const fuselage = new THREE.Mesh(new THREE.BoxGeometry(1.15, 1.15, 4.4), bodyMat);
-    fuselage.position.set(0, 1.05, 0.0);
-    fuselage.castShadow = true;
-    g.add(fuselage);
-
-    // Tapered tail cone
-    const tailCone = new THREE.Mesh(new THREE.ConeGeometry(0.68, 2.8, 4), bodyMat);
-    tailCone.rotation.x = Math.PI / 2;
-    tailCone.rotation.y = Math.PI / 4;
-    tailCone.position.set(0, 1.12, 3.6);
-    tailCone.castShadow = true;
-    g.add(tailCone);
-
-    // Side stripe
-    const stripe = new THREE.Mesh(new THREE.BoxGeometry(1.2, 0.2, 4.5), accentMat);
-    stripe.position.set(0, 0.96, 0.1);
-    g.add(stripe);
-
-    // Nose cowling
-    const nose = new THREE.Mesh(new THREE.CylinderGeometry(0.45, 0.56, 1.0, 10), goldMat);
-    nose.rotation.x = Math.PI / 2;
-    nose.position.set(0, 1.05, -2.55);
-    g.add(nose);
-
-    // Cockpit windshield
-    const cockpit = new THREE.Mesh(new THREE.BoxGeometry(1.06, 0.52, 1.15), glassMat);
-    cockpit.position.set(0, 1.44, -0.78);
-    cockpit.rotation.x = 0.28;
-    g.add(cockpit);
-
-    // High Cessna-style wing
-    const wing = new THREE.Mesh(new THREE.BoxGeometry(10.6, 0.18, 1.55), bodyMat);
-    wing.position.set(0, 1.72, -0.2);
-    wing.castShadow = true;
-    g.add(wing);
-
-    const wingAccent = new THREE.Mesh(new THREE.BoxGeometry(10.65, 0.06, 0.38), accentMat);
-    wingAccent.position.set(0, 1.82, 0.25);
-    g.add(wingAccent);
-
-    // Wing struts
-    for (const side of [-1, 1]) {
-      const strut = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.04, 1.9, 6), darkMat);
-      strut.position.set(side * 1.45, 1.18, -0.2);
-      strut.rotation.z = side * -1.05;
-      g.add(strut);
-    }
-
-    // Horizontal & vertical tail stabilizers
-    const hStab = new THREE.Mesh(new THREE.BoxGeometry(3.5, 0.12, 0.95), bodyMat);
-    hStab.position.set(0, 1.28, 4.45);
-    g.add(hStab);
-
-    const vStab = new THREE.Mesh(new THREE.BoxGeometry(0.16, 1.55, 1.15), accentMat);
-    vStab.position.set(0, 1.92, 4.38);
-    vStab.rotation.x = -0.22;
-    g.add(vStab);
-
-    // Seaplane twin pontoons / floats
-    for (const side of [-1, 1]) {
-      const pontoon = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.34, 4.2), accentMat);
-      pontoon.position.set(side * 1.05, 0.22, -0.35);
-      pontoon.castShadow = true;
-      g.add(pontoon);
-
-      const pTip = new THREE.Mesh(new THREE.ConeGeometry(0.28, 0.85, 6), goldMat);
-      pTip.rotation.x = -Math.PI / 2;
-      pTip.position.set(side * 1.05, 0.22, -2.85);
-      g.add(pTip);
-
-      const pStrut = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.04, 0.65, 6), darkMat);
-      pStrut.position.set(side * 0.72, 0.52, -0.4);
-      pStrut.rotation.z = side * 0.55;
-      g.add(pStrut);
-    }
-
-    // Spinning propeller
+    const { mat } = M.createModelMaterial({ paint: new THREE.Color('#e8e9e8') });
+    g.add(Vehicles.mesh(M.seaplane(), mat));
     this.planeProp = new THREE.Group();
-    this.planeProp.position.set(0, 1.05, -3.12);
-    const hub = new THREE.Mesh(new THREE.ConeGeometry(0.16, 0.35, 8), darkMat);
-    hub.rotation.x = -Math.PI / 2;
-    const blade1 = new THREE.Mesh(new THREE.BoxGeometry(2.15, 0.16, 0.05), darkMat);
-    const blade2 = new THREE.Mesh(new THREE.BoxGeometry(0.16, 2.15, 0.05), darkMat);
-    const tipMat = new THREE.MeshBasicMaterial({ color: 0xf59e0b });
-    const tipL = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.17, 0.06), tipMat);
-    tipL.position.x = -1.0;
-    const tipR = tipL.clone();
-    tipR.position.x = 1.0;
-    this.planeProp.add(hub, blade1, blade2, tipL, tipR);
+    this.planeProp.position.set(0, 1.08, -2.98);
+    this.planeProp.add(Vehicles.mesh(M.propeller(), mat));
+    const disc = new THREE.Mesh(new THREE.CircleGeometry(1.08, 40), new THREE.MeshBasicMaterial({ color: 0x222222, transparent: true, opacity: 0.12, side: THREE.DoubleSide, depthWrite: false }));
+    this.planeProp.add(disc);
     g.add(this.planeProp);
-
-    // Aviation navigation strobes (red port / green starboard / white tail)
     this.planeRedStrobe = new THREE.MeshBasicMaterial({ color: 0xff3b30 });
     this.planeGreenStrobe = new THREE.MeshBasicMaterial({ color: 0x34f57a });
     this.planeTailStrobe = new THREE.MeshBasicMaterial({ color: 0xffffff });
-
-    const redBulb = new THREE.Mesh(new THREE.SphereGeometry(0.14, 8, 8), this.planeRedStrobe);
-    redBulb.position.set(-5.32, 1.74, -0.2);
-    const greenBulb = new THREE.Mesh(new THREE.SphereGeometry(0.14, 8, 8), this.planeGreenStrobe);
-    greenBulb.position.set(5.32, 1.74, -0.2);
-    const tailBulb = new THREE.Mesh(new THREE.SphereGeometry(0.12, 8, 8), this.planeTailStrobe);
-    tailBulb.position.set(0, 2.7, 4.78);
-    g.add(redBulb, greenBulb, tailBulb);
-
+    const bulb = (m: THREE.Material, x: number, y: number, z: number) => {
+      const b = new THREE.Mesh(new THREE.SphereGeometry(0.055, 10, 8), m);
+      b.position.set(x, y, z);
+      g.add(b);
+    };
+    bulb(this.planeRedStrobe, -5.55, 2.07, -0.3);
+    bulb(this.planeGreenStrobe, 5.55, 2.07, -0.3);
+    bulb(this.planeTailStrobe, 0, 3.17, 5.0);
     return g;
   }
 }

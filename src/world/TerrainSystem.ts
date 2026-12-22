@@ -1,4 +1,6 @@
 import * as THREE from 'three';
+import { Assets } from '../render/Assets';
+import { NOISE_GLSL } from '../render/shaderPatches';
 import type { LanduseData, TerrainMeta, WaterData } from '../core/types';
 
 export function pointInRing(x: number, z: number, ring: [number, number][]): boolean {
@@ -15,11 +17,14 @@ export function pointInRing(x: number, z: number, ring: [number, number][]): boo
 }
 
 export class TerrainSystem {
-  readonly mesh: THREE.Mesh;
+  readonly mesh: THREE.Group;
   readonly meta: TerrainMeta;
   readonly heights: Float32Array;
   readonly heightTexture: THREE.DataTexture;
-  private readonly albedoTex: THREE.CanvasTexture;
+  private readonly splatTex: THREE.CanvasTexture;
+  private readonly material: THREE.MeshStandardMaterial;
+  private splatPixels: Uint8ClampedArray | null = null;
+  private splatSize = 0;
 
   constructor(
     scene: THREE.Scene,
@@ -33,22 +38,58 @@ export class TerrainSystem {
     this.heights = new Float32Array(rawHeights);
 
     this.carveWaterPolygons(water);
+    this.smoothShoreline();
+    this.gradeAirfield();
     this.heightTexture = this.buildHeightDataTexture();
-    this.albedoTex = this.buildAlbedoCanvasTexture(water, landuse);
-
-    const meshGeo = this.buildTerrainGeometry();
-    const mat = new THREE.MeshStandardMaterial({
-      map: this.albedoTex,
-      roughness: 0.94,
-      metalness: 0.02,
-      side: THREE.FrontSide,
-    });
-
-    this.mesh = new THREE.Mesh(meshGeo, mat);
-    this.mesh.receiveShadow = true;
-    this.mesh.castShadow = false;
+    this.splatTex = this.buildSplatTexture(landuse);
+    this.material = this.buildMaterial();
+    this.mesh = this.buildTerrainTiles();
     this.mesh.name = 'DaNangTerrain';
     scene.add(this.mesh);
+  }
+
+  /** Relaxes the stair-stepped 30 m DEM shoreline into natural beach slopes and river banks */
+  private smoothShoreline(): void {
+    const { width: w, height: h } = this.meta;
+    for (let pass = 0; pass < 2; pass++) {
+      const src = new Float32Array(this.heights);
+      for (let r = 1; r < h - 1; r++) {
+        for (let c = 1; c < w - 1; c++) {
+          const i = r * w + c;
+          if (src[i] > 7) continue;
+          let lo = Infinity;
+          let hi = -Infinity;
+          for (const o of [-w - 1, -w, -w + 1, -1, 1, w - 1, w, w + 1]) {
+            lo = Math.min(lo, src[i + o]);
+            hi = Math.max(hi, src[i + o]);
+          }
+          if (lo > 0 || hi < -0.2) continue;
+          this.heights[i] =
+            src[i] * 0.3 + (src[i - 1] + src[i + 1] + src[i - w] + src[i + w]) * 0.115 + (src[i - w - 1] + src[i - w + 1] + src[i + w - 1] + src[i + w + 1]) * 0.06;
+        }
+      }
+    }
+  }
+
+  /** The satellite DEM sees hangars and aircraft as lumps; grade the airfield flat like the real one */
+  private gradeAirfield(): void {
+    const { width: w, height: h, minX, maxX, minZ, maxZ } = this.meta;
+    const cx = (maxX - minX) / (w - 1), cz = (maxZ - minZ) / (h - 1);
+    for (let pass = 0; pass < 70; pass++) {
+      const src = new Float32Array(this.heights);
+      for (let r = 1; r < h - 1; r++) {
+        const z = minZ + r * cz;
+        if (z < -350 || z > 3900) continue;
+        for (let c = 1; c < w - 1; c++) {
+          const x = minX + c * cx;
+          if (x < -3750 || x > -2250) continue;
+          const i = r * w + c;
+          if (src[i] < 0.8) continue;
+          const e = THREE.MathUtils.clamp(Math.min(x + 3750, -2250 - x, z + 350, 3900 - z) / 220, 0, 1);
+          this.heights[i] = src[i] + ((src[i - 1] + src[i + 1] + src[i - w] + src[i + w]) / 4 - src[i]) * e;
+        }
+      }
+    }
   }
 
   /**
@@ -107,11 +148,11 @@ export class TerrainSystem {
   }
 
   /**
-   * Compact RGBA/Float-free 256x256 depth texture encoding elevation [-30m..+30m] -> [0..1]
+   * Compact float-free 512x512 depth texture encoding elevation [-12m..+4m] -> [0..1]
    * so WaterSystem's GLSL shader works identically across WebGL1/2 & SwiftShader.
    */
   private buildHeightDataTexture(): THREE.DataTexture {
-    const texSize = 256;
+    const texSize = 512;
     const data = new Uint8Array(texSize * texSize * 4);
     const { minX, maxX, minZ, maxZ } = this.meta;
 
@@ -120,8 +161,8 @@ export class TerrainSystem {
       for (let c = 0; c < texSize; c++) {
         const x = minX + (c / (texSize - 1)) * (maxX - minX);
         const h = this.getTerrainHeight(x, z);
-        // Pack [-30m .. +30m] into 0..255 in R channel (0.5 = 0m sea level)
-        const n = Math.max(0, Math.min(1, (h + 30) / 60));
+        // Pack [-12m .. +4m] into 0..255: 6 cm steps around the waterline
+        const n = Math.max(0, Math.min(1, (h + 12) / 16));
         const byte = Math.round(n * 255);
         const o = (r * texSize + c) * 4;
         data[o] = byte;
@@ -141,221 +182,209 @@ export class TerrainSystem {
     return tex;
   }
 
-  /**
-   * Bakes a crisp 1024x1024 world-space albedo map blending:
-   * - DEM elevation & steep cliff slopes (Son Tra Peninsula, Marble Mountains)
-   * - Real OSM landuse polygons (My Khe golden sand beaches, parks, forests, airport, urban grid)
-   * - Submerged bright coastal seabed tints under East Sea & Han River
-   * - Procedural stipple noise so hills, sand, and ground feel rich close-up!
-   */
-  private buildAlbedoCanvasTexture(water: WaterData, landuse: LanduseData): THREE.CanvasTexture {
-    const size = 1024;
+  /** Surface weights painted from OSM landuse: R = sand, G = grass, B = forest, black = urban ground */
+  private buildSplatTexture(landuse: LanduseData): THREE.CanvasTexture {
+    const size = 2048;
     const canvas = document.createElement('canvas');
-    canvas.width = size;
-    canvas.height = size;
-    const ctx = canvas.getContext('2d')!;
-    const img = ctx.createImageData(size, size);
-    const px = img.data;
-
+    canvas.width = canvas.height = size;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
     const { minX, maxX, minZ, maxZ } = this.meta;
-    const dxStep = (maxX - minX) / size;
-    const dzStep = (maxZ - minZ) / size;
 
-    const hash = (x: number, y: number) => {
-      const n = Math.sin(x * 127.1 + y * 311.7) * 43758.5453;
-      return n - Math.floor(n);
+    // Elevation-driven base at half resolution, smoothly upscaled
+    const bs = 512;
+    const base = document.createElement('canvas');
+    base.width = base.height = bs;
+    const bctx = base.getContext('2d')!;
+    const img = bctx.createImageData(bs, bs);
+    const sm = (a: number, b: number, v: number) => {
+      const t = Math.max(0, Math.min(1, (v - a) / (b - a)));
+      return t * t * (3 - 2 * t);
     };
-
-    for (let r = 0; r < size; r++) {
-      const z = minZ + (r / (size - 1)) * (maxZ - minZ);
-      for (let c = 0; c < size; c++) {
-        const x = minX + (c / (size - 1)) * (maxX - minX);
+    for (let r = 0; r < bs; r++) {
+      const z = minZ + (r / (bs - 1)) * (maxZ - minZ);
+      for (let c = 0; c < bs; c++) {
+        const x = minX + (c / (bs - 1)) * (maxX - minX);
         const h = this.getTerrainHeight(x, z);
-        const hx = this.getTerrainHeight(x + dxStep * 1.5, z);
-        const hz = this.getTerrainHeight(x, z + dzStep * 1.5);
-        const slope = Math.hypot((hx - h) / (dxStep * 1.5), (hz - h) / (dzStep * 1.5));
-        const noise = (hash(c * 0.45, r * 0.45) - 0.5) * 0.08 + (hash(c * 1.3, r * 1.3) - 0.5) * 0.04;
-
-        let rr = 148;
-        let gg = 144;
-        let bb = 135;
-
-        if (h < -0.1) {
-          // Seabed / river bed gradient (shallow bright sand -> deep navy)
-          const t = Math.min(1, -h / 18);
-          rr = 145 * (1 - t) + 18 * t;
-          gg = 175 * (1 - t) + 46 * t;
-          bb = 152 * (1 - t) + 78 * t;
-        } else if (h < 6.8 && x > 1920) {
-          // Natural eastern My Khe / Pham Van Dong sandy shoreline band
-          const t = Math.min(1, h / 6.8);
-          rr = 232 * (1 - t * 0.08) + noise * 26;
-          gg = 211 * (1 - t * 0.08) + noise * 24;
-          bb = 160 * (1 - t * 0.12) + noise * 20;
-        } else if (h > 26 || (h > 14 && z < -2800 && x > 1600)) {
-          // Son Tra Peninsula & Marble Mountains lush tropical rainforest
-          const altT = Math.min(1, (h - 20) / 420);
-          const forestR = 44 + (1 - altT) * 20 + noise * 28;
-          const forestG = 92 + (1 - altT) * 28 + noise * 36;
-          const forestB = 46 + (1 - altT) * 14 + noise * 22;
-
-          // Granite cliffs on steep slopes
-          const cliffT = Math.max(0, Math.min(1, (slope - 0.42) / 0.42));
-          rr = forestR * (1 - cliffT) + (128 + noise * 35) * cliffT;
-          gg = forestG * (1 - cliffT) + (124 + noise * 35) * cliffT;
-          bb = forestB * (1 - cliffT) + (116 + noise * 30) * cliffT;
-        } else if (h > 10) {
-          // Lush foothills transitioning into city
-          const t = Math.min(1, (h - 10) / 18);
-          const cityR = 166 + noise * 24;
-          const cityG = 160 + noise * 22;
-          const cityB = 148 + noise * 20;
-          rr = cityR * (1 - t) + (68 + noise * 24) * t;
-          gg = cityG * (1 - t) + (116 + noise * 26) * t;
-          bb = cityB * (1 - t) + (62 + noise * 18) * t;
-        } else {
-          // Smoothly blend dense urban core concrete -> lush suburban meadows/fields west & south
-          const cityDistW = Math.max(0, Math.min(1, (-2600 - x) / 1400));
-          const cityDistS = Math.max(0, Math.min(1, (z - 2800) / 1500));
-          const cityDistN = Math.max(0, Math.min(1, (-4200 - z) / 1200));
-          const outsideCity = Math.max(cityDistW, Math.max(cityDistS, cityDistN));
-
-          const patch = (hash(Math.floor(c / 14), Math.floor(r / 14)) - 0.5) * 18;
-          const coastBoost = Math.max(0, Math.min(1, (x - 1650) / 700));
-          const urbanR = 148 + coastBoost * 28 + patch * 0.45 + noise * 22;
-          const urbanG = 147 + coastBoost * 20 + patch * 0.45 + noise * 20;
-          const urbanB = 136 + coastBoost * 4 + patch * 0.4 + noise * 18;
-
-          // Tropical meadow / paddy patchwork outside city core
-          const meadowR = 78 + patch * 0.9 + noise * 26;
-          const meadowG = 118 + patch * 1.1 + noise * 32;
-          const meadowB = 64 + patch * 0.5 + noise * 18;
-
-          rr = urbanR * (1 - outsideCity) + meadowR * outsideCity;
-          gg = urbanG * (1 - outsideCity) + meadowG * outsideCity;
-          bb = urbanB * (1 - outsideCity) + meadowB * outsideCity;
-        }
-
-        const o = (r * size + c) * 4;
-        px[o] = Math.max(0, Math.min(255, rr));
-        px[o + 1] = Math.max(0, Math.min(255, gg));
-        px[o + 2] = Math.max(0, Math.min(255, bb));
-        px[o + 3] = 255;
+        const forest = sm(12, 28, h);
+        const outside = Math.max(1 - sm(-4000, -2600, x), sm(2800, 4300, z), 1 - sm(-5400, -4200, z));
+        const sand = Math.max(1 - sm(0.2, 1.6, h), sm(1920, 2060, x) * (1 - sm(5, 7.5, h)));
+        const o = (r * bs + c) * 4;
+        img.data[o] = 255 * sand * (1 - forest);
+        img.data[o + 1] = 255 * outside * (1 - forest) * (1 - sand) * 0.9;
+        img.data[o + 2] = 255 * forest;
+        img.data[o + 3] = 255;
       }
     }
-    ctx.putImageData(img, 0, 0);
+    bctx.putImageData(img, 0, 0);
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(base, 0, 0, size, size);
 
-    // Helper mapping world (x, z) -> canvas pixels
-    const toPx = (wx: number, wz: number): [number, number] => [
-      ((wx - minX) / (maxX - minX)) * size,
-      ((wz - minZ) / (maxZ - minZ)) * size,
-    ];
-
-    const fillPoly = (ring: [number, number][], fill: string, alpha = 1) => {
-      if (ring.length < 3) return;
-      ctx.save();
-      ctx.globalAlpha = alpha;
+    const paint = (kind: string, fill: string, alpha: number) => {
       ctx.fillStyle = fill;
-      ctx.beginPath();
-      const [sx, sy] = toPx(ring[0][0], ring[0][1]);
-      ctx.moveTo(sx, sy);
-      for (let i = 1; i < ring.length; i++) {
-        const [x, y] = toPx(ring[i][0], ring[i][1]);
-        ctx.lineTo(x, y);
-      }
-      ctx.closePath();
-      ctx.fill();
-      ctx.restore();
-    };
-
-    // Paint OSM landuse layers cleanly from broad to fine
-    const layerOrder: Record<string, { color: string; alpha: number }> = {
-      residential: { color: '#b4afa4', alpha: 0.35 },
-      commercial: { color: '#c4beb2', alpha: 0.45 },
-      airport: { color: '#97a886', alpha: 0.72 },
-      forest: { color: '#2f6334', alpha: 0.78 },
-      grass: { color: '#588c4b', alpha: 0.68 },
-      park: { color: '#4c8e45', alpha: 0.85 },
-      plaza: { color: '#d0cac0', alpha: 0.88 },
-      pier: { color: '#c8c3ba', alpha: 0.9 },
-      beach: { color: '#ebd49d', alpha: 0.95 },
-    };
-
-    for (const kind of Object.keys(layerOrder)) {
-      const style = layerOrder[kind];
+      ctx.globalAlpha = alpha;
       for (const area of landuse.areas) {
-        if (area.kind === kind) {
-          fillPoly(area.polygon, style.color, style.alpha);
-        }
+        if (area.kind !== kind || area.polygon.length < 3) continue;
+        ctx.beginPath();
+        area.polygon.forEach(([x, z], i) => {
+          const px = ((x - minX) / (maxX - minX)) * size;
+          const pz = ((z - minZ) / (maxZ - minZ)) * size;
+          if (i) ctx.lineTo(px, pz);
+          else ctx.moveTo(px, pz);
+        });
+        ctx.closePath();
+        ctx.fill();
       }
-    }
+    };
+    paint('airport', '#00d800', 0.9);
+    paint('forest', '#0010ff', 0.85);
+    paint('grass', '#00f000', 0.85);
+    paint('park', '#00ff10', 0.92);
+    paint('plaza', '#000000', 1);
+    paint('pier', '#000000', 1);
+    paint('beach', '#ff0000', 1);
+    ctx.globalAlpha = 1;
 
-    // Subtle dark riverbed reinforcement beneath water polygons
-    for (const wp of water.polygons) {
-      if (wp.outer.length < 3) continue;
-      ctx.save();
-      ctx.fillStyle = wp.kind === 'ocean' ? '#173859' : '#1b5066';
-      ctx.globalAlpha = 0.55;
-      ctx.beginPath();
-      const [sx, sy] = toPx(wp.outer[0][0], wp.outer[0][1]);
-      ctx.moveTo(sx, sy);
-      for (let i = 1; i < wp.outer.length; i++) {
-        const [x, y] = toPx(wp.outer[i][0], wp.outer[i][1]);
-        ctx.lineTo(x, y);
-      }
-      ctx.closePath();
-      if (wp.holes) {
-        for (const hole of wp.holes) {
-          if (hole.length < 3) continue;
-          const [hx, hy] = toPx(hole[0][0], hole[0][1]);
-          ctx.moveTo(hx, hy);
-          for (let i = 1; i < hole.length; i++) {
-            const [x, y] = toPx(hole[i][0], hole[i][1]);
-            ctx.lineTo(x, y);
-          }
-          ctx.closePath();
-        }
-      }
-      ctx.fill('evenodd');
-      ctx.restore();
-    }
-
+    this.splatPixels = ctx.getImageData(0, 0, size, size).data;
+    this.splatSize = size;
     const tex = new THREE.CanvasTexture(canvas);
-    tex.colorSpace = THREE.SRGBColorSpace;
-    tex.wrapS = THREE.ClampToEdgeWrapping;
-    tex.wrapT = THREE.ClampToEdgeWrapping;
-    tex.flipY = true;
+    tex.colorSpace = THREE.NoColorSpace;
+    tex.flipY = false;
     tex.anisotropy = 4;
-    tex.needsUpdate = true;
     return tex;
   }
 
-  private buildTerrainGeometry(): THREE.BufferGeometry {
+  private buildMaterial(): THREE.MeshStandardMaterial {
+    const S = Assets.surfaces;
     const { minX, maxX, minZ, maxZ } = this.meta;
-    const widthX = maxX - minX;
-    const depthZ = maxZ - minZ;
+    const mat = new THREE.MeshStandardMaterial({ roughness: 0.95, metalness: 0 });
+    mat.onBeforeCompile = (sh) => {
+      Object.assign(sh.uniforms, {
+        tSplat: { value: this.splatTex },
+        tSand: { value: S.sand.diff }, tSandN: { value: S.sand.nor },
+        tGrass: { value: S.grass.diff }, tGrassN: { value: S.grass.nor },
+        tRock: { value: S.rock.diff }, tRockN: { value: S.rock.nor },
+        tCity: { value: S.concrete.diff }, tSoil: { value: S.soil.diff },
+        uBox: { value: new THREE.Vector4(minX, minZ, 1 / (maxX - minX), 1 / (maxZ - minZ)) },
+      });
+      sh.vertexShader = sh.vertexShader
+        .replace('#include <common>', '#include <common>\nvarying vec3 vW; varying vec3 vWN;')
+        .replace('#include <begin_vertex>', '#include <begin_vertex>\nvW = position; vWN = normal;');
+      sh.fragmentShader = sh.fragmentShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+          varying vec3 vW; varying vec3 vWN;
+          uniform sampler2D tSplat, tSand, tSandN, tGrass, tGrassN, tRock, tRockN, tCity, tSoil; uniform vec4 uBox;
+          vec3 gNrm; float gRough;
+          ${NOISE_GLSL}
+          // Two rotated scales of each photo texture hide tiling from street level up to the air
+          vec3 tex2(sampler2D t, vec2 p, float far) { vec3 a = texture2D(t, p).rgb; vec3 b = texture2D(t, mat2(0.8, -0.6, 0.6, 0.8) * p * 0.137 + 0.31).rgb; return mix(a, b, 0.35 + 0.45 * far); }`
+        )
+        .replace(
+          '#include <map_fragment>',
+          `
+          vec2 p = vW.xz; float camD = length(cameraPosition - vW); float far = smoothstep(40.0, 500.0, camD);
+          vec2 wob = vec2(dnFbm(p * 0.05), dnFbm(p * 0.05 + 40.0)) - 0.5;
+          vec3 sp = texture2D(tSplat, (p + wob * 16.0 - uBox.xy) * uBox.zw).rgb;
+          float macro = dnFbm(p * 0.011), meso = dnFbm(p * 0.09 + 9.0);
+          float slope = 1.0 - normalize(vWN).y;
+          vec3 gr = tex2(tGrass, p / 3.2, far); float gl0 = dot(gr, vec3(0.33));
+          vec3 grass = mix(vec3(0.105, 0.150, 0.045), vec3(0.175, 0.190, 0.072), macro) * (0.35 + gl0 * 2.3) * mix(0.78, 1.15, meso);
+          vec3 sand = tex2(tSand, p / 3.6, far) * vec3(1.80, 2.00, 2.45) * mix(0.9, 1.07, meso);
+          vec3 rock = tex2(tRock, vec2(p.x + p.y, vW.y * 1.4) / 9.0, far) * vec3(1.15, 1.45, 2.90);
+          vec3 forest = mix(vec3(0.040, 0.072, 0.018), vec3(0.085, 0.118, 0.034), meso) * (0.55 + gl0 * 1.6);
+          vec3 cityC = tex2(tCity, p / 5.0, far) * vec3(2.0, 1.93, 1.80) * mix(0.72, 1.12, meso);
+          vec3 soil = tex2(tSoil, p / 3.0, far) * vec3(1.25, 1.28, 1.35);
+          // Urban lots mix paving slabs, bare earth and scrub
+          float lot = dnFbm(p * 0.021 + wob * 0.8 + 70.0);
+          vec3 city = mix(cityC, soil, smoothstep(0.58, 0.72, meso * 0.45 + lot * 0.6) * 0.8);
+          city = mix(city, grass, smoothstep(0.57, 0.65, meso * 0.35 + (1.0 - lot) * 0.65));
+          vec3 w = smoothstep(0.12, 0.72, sp + (meso - 0.5) * 0.4);
+          vec3 alb = mix(city, grass, w.g); alb = mix(alb, forest, w.b); alb = mix(alb, sand, w.r);
+          float rk = smoothstep(0.24, 0.42, slope + (meso - 0.5) * 0.18) * (1.0 - w.r); alb = mix(alb, rock, rk);
+          // Swash zone: wet sand is darker and mirror-smooth
+          float wet = 1.0 - smoothstep(0.12, 0.75, vW.y + (meso - 0.5) * 0.35);
+          alb *= mix(1.0, 0.5, wet);
+          alb *= mix(vec3(1.0), vec3(0.42, 0.62, 0.62), smoothstep(0.0, -3.0, vW.y) );
+          diffuseColor.rgb = alb;
+          gRough = mix(mix(0.93, 0.26, wet), 0.9, w.g);
+          float nk = 1.0 - smoothstep(30.0, 220.0, camD); gNrm = vec3(0.0, 0.0, 1.0);
+          if (nk > 0.0) {
+            vec3 nS = texture2D(tSandN, p / 3.6).xyz * 2.0 - 1.0, nG = texture2D(tGrassN, p / 3.2).xyz * 2.0 - 1.0, nR = texture2D(tRockN, vec2(p.x + p.y, vW.y * 1.4) / 9.0).xyz * 2.0 - 1.0;
+            vec3 n = mix(vec3(0.0, 0.0, 1.0), nG, max(w.g, w.b)); n = mix(n, nS, w.r); n = mix(n, nR, rk);
+            gNrm = normalize(mix(vec3(0.0, 0.0, 1.0), n, nk * (1.0 - wet * 0.8)));
+          }`.replace('smoothstep(0.0, -3.0, vW.y)', '1.0 - smoothstep(-3.0, 0.0, vW.y)')
+        )
+        .replace('#include <roughnessmap_fragment>', 'float roughnessFactor = gRough;')
+        .replace(
+          '#include <normal_fragment_maps>',
+          'normal = normalize((viewMatrix * vec4(normalize(normalize(vWN) + vec3(gNrm.x, 0.0, -gNrm.y) * 1.15), 0.0)).xyz);'
+        );
+    };
+    return mat;
+  }
 
-    // Cap render mesh segments for buttery FPS even in software WebGL (full DEM used in height queries!)
-    const segX = Math.min(256, Math.max(64, this.meta.width - 1));
-    const segZ = Math.min(256, Math.max(64, this.meta.height - 1));
-
-    const geo = new THREE.PlaneGeometry(widthX, depthZ, segX, segZ);
-    geo.rotateX(-Math.PI / 2);
-
-    const pos = geo.attributes.position as THREE.BufferAttribute;
-    const centerX = (minX + maxX) * 0.5;
-    const centerZ = (minZ + maxZ) * 0.5;
-
-    for (let i = 0; i < pos.count; i++) {
-      const wx = pos.getX(i) + centerX;
-      const wz = pos.getZ(i) + centerZ;
-      const h = this.getTerrainHeight(wx, wz);
-      pos.setXYZ(i, wx, h, wz);
+  /** Full-resolution DEM split into frustum-cullable tiles with seamless shared normals */
+  private buildTerrainTiles(): THREE.Group {
+    const { minX, maxX, minZ, maxZ, width: W, height: H } = this.meta;
+    const dx = (maxX - minX) / (W - 1);
+    const dz = (maxZ - minZ) / (H - 1);
+    const group = new THREE.Group();
+    const T = 64;
+    for (let tr = 0; tr < H - 1; tr += T) {
+      for (let tc = 0; tc < W - 1; tc += T) {
+        const nr = Math.min(T, H - 1 - tr);
+        const nc = Math.min(T, W - 1 - tc);
+        const pos = new Float32Array((nr + 1) * (nc + 1) * 3);
+        const nrm = new Float32Array(pos.length);
+        let deep = true;
+        for (let r = 0, k = 0; r <= nr; r++) {
+          for (let c = 0; c <= nc; c++, k += 3) {
+            const R = tr + r;
+            const C = tc + c;
+            const h = this.heights[R * W + C];
+            if (h > -6) deep = false;
+            pos[k] = minX + C * dx;
+            pos[k + 1] = h;
+            pos[k + 2] = minZ + R * dz;
+            const gx = (this.heights[R * W + Math.min(W - 1, C + 1)] - this.heights[R * W + Math.max(0, C - 1)]) / (2 * dx);
+            const gz = (this.heights[Math.min(H - 1, R + 1) * W + C] - this.heights[Math.max(0, R - 1) * W + C]) / (2 * dz);
+            const l = Math.hypot(gx, 1, gz);
+            nrm[k] = -gx / l;
+            nrm[k + 1] = 1 / l;
+            nrm[k + 2] = -gz / l;
+          }
+        }
+        if (deep) continue; // invisible below opaque deep water
+        const idx: number[] = [];
+        for (let r = 0; r < nr; r++) {
+          for (let c = 0; c < nc; c++) {
+            const a = r * (nc + 1) + c;
+            const b = a + nc + 1;
+            idx.push(a, b, a + 1, a + 1, b, b + 1);
+          }
+        }
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+        geo.setAttribute('normal', new THREE.BufferAttribute(nrm, 3));
+        geo.setIndex(idx);
+        const m = new THREE.Mesh(geo, this.material);
+        m.receiveShadow = true;
+        group.add(m);
+      }
     }
+    return group;
+  }
 
-    geo.computeVertexNormals();
-    geo.computeBoundingSphere();
-    return geo;
+  /** Grass weight 0..1 painted at a world position */
+  getGrass(x: number, z: number): number {
+    if (!this.splatPixels) return 0;
+    const { minX, maxX, minZ, maxZ } = this.meta;
+    const c = Math.floor(((x - minX) / (maxX - minX)) * this.splatSize);
+    const r = Math.floor(((z - minZ) / (maxZ - minZ)) * this.splatSize);
+    if (c < 0 || r < 0 || c >= this.splatSize || r >= this.splatSize) return 0;
+    const o = (r * this.splatSize + c) * 4;
+    return this.splatPixels[o] > 60 ? 0 : this.splatPixels[o + 1] / 255;
   }
 
   /** Fast bilinear elevation query directly against the full-resolution DEM grid */
@@ -387,9 +416,11 @@ export class TerrainSystem {
   }
 
   dispose(): void {
-    this.mesh.geometry.dispose();
-    (this.mesh.material as THREE.Material).dispose();
-    this.albedoTex.dispose();
+    this.mesh.traverse((o) => {
+      if (o instanceof THREE.Mesh) o.geometry.dispose();
+    });
+    this.material.dispose();
+    this.splatTex.dispose();
     this.heightTexture.dispose();
   }
 }

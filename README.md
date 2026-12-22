@@ -14,6 +14,18 @@ A browser-based 3D open-world sandbox of **Da Nang, Vietnam**, built from real *
 - **3 Minigames**: *Bánh Mì Express* (scooter delivery), *Han River Regatta* (boat slalom), and *Son Tra Sky Rings* (aerial flight challenge).
 - **Dynamic Day/Night Cycle**, live OSM minimap, fast-travel menu, ambient road traffic & Han River cruise boats, and Web Audio soundscape.
 
+## Graphics
+- **Physical sky**: Rayleigh/Mie/ozone scattering, raymarched volumetric clouds, image-based lighting re-baked from the live sky, height fog with sun scattering, stars and moon.
+- **HDR pipeline**: 3-cascade sun shadows, MSAA, ambient occlusion, bloom, god rays, ACES filmic grade.
+- **City**: per-pixel facades with recessed windows, room interiors, balconies and Vietnamese shop signs; photo-textured terrain, asphalt and pavements; street lamps and power lines; parked scooters and pedestrians.
+- **Water**: planar reflections, depth-based colour, caustics, sun glitter and surf.
+- **Foliage**: trees baked from photogrammetry-grade scans, near/far level of detail, wind and leaf translucency.
+- **Quality tiers** are picked from the device and resolution adapts at runtime. Force one with `?quality=low|medium|high`.
+
+Between the real OSM footprints, gaps along streets are filled with **procedurally generated houses** - these are not OSM data. Shop names are invented.
+
+Textures and tree scans in `public/textures/` come from [Poly Haven](https://polyhaven.com) (CC0).
+
 ## Run Locally
 ```bash
 npm install

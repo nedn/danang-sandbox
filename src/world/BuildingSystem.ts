@@ -1,7 +1,9 @@
 import * as THREE from 'three';
-import type { BuildingFeature, BuildingsData, BuildingStyle } from '../core/types';
+import type { BuildingsData, BuildingStyle, LanduseData, RoadsData } from '../core/types';
 import { latLonToWorld } from '../core/geo';
-import type { ProceduralTextureBank } from './ProceduralTextures';
+import { Assets } from '../render/Assets';
+import { quality } from '../render/quality';
+import { createFacadeMaterial, facadeUniforms } from './facadeMaterial';
 import type { TerrainSystem } from './TerrainSystem';
 
 interface ExclusionZone {
@@ -40,16 +42,6 @@ const STYLE_WALL_PALETTES: Record<BuildingStyle, string[]> = {
   religious: ['#f5e8cf', '#e8b9a8', '#f2dcb8', '#f7ede0'],
 };
 
-const STYLE_ROOF_PALETTES: Record<BuildingStyle, string[]> = {
-  shophouse: ['#b24e3c', '#3c6e8c', '#8c8f92', '#4c7a5f', '#a65e3e', '#6f777d'],
-  residential: ['#a84a38', '#3c6b86', '#8a8c8f', '#b85a3a', '#4d7c60'],
-  hotel: ['#6e757d', '#868d94', '#5c646c', '#98a0a6'],
-  commercial: ['#636a72', '#7a8086', '#545b63', '#8c949c'],
-  industrial: ['#486f8c', '#7d878f', '#4e6b58', '#8a4e42'],
-  civic: ['#8e4838', '#757d84', '#526878'],
-  religious: ['#9c3f2c', '#b55633', '#c88c38'],
-};
-
 function hashStr(s: string): number {
   let h = 2166136261;
   for (let i = 0; i < s.length; i++) {
@@ -86,302 +78,515 @@ function cleanRing(raw: [number, number][]): [number, number][] {
   return pts;
 }
 
-interface GeomBucket {
+const STYLE_ID: Record<BuildingStyle, number> = { shophouse: 0, residential: 1, hotel: 2, commercial: 3, industrial: 4, civic: 5, religious: 6 };
+
+interface Bucket {
   pos: number[];
   norm: number[];
   uv: number[];
   col: number[];
+  b: number[];
   idx: number[];
 }
+const newBucket = (): Bucket => ({ pos: [], norm: [], uv: [], col: [], b: [], idx: [] });
 
-function createBucket(): GeomBucket {
-  return { pos: [], norm: [], uv: [], col: [], idx: [] };
+type LayerName = 'wall' | 'flat' | 'tile' | 'metal' | 'prop';
+type Chunk = Record<LayerName, Bucket>;
+
+type Pt = [number, number];
+
+/** Coarse occupancy raster used to place infill houses without touching roads, water, parks or real footprints */
+class Occupancy {
+  readonly cell = 3;
+  readonly w: number;
+  readonly h: number;
+  readonly data: Uint8Array;
+  constructor(readonly x0: number, readonly z0: number, x1: number, z1: number) {
+    this.w = Math.ceil((x1 - x0) / this.cell);
+    this.h = Math.ceil((z1 - z0) / this.cell);
+    this.data = new Uint8Array(this.w * this.h);
+  }
+  get(x: number, z: number): number {
+    const c = Math.floor((x - this.x0) / this.cell);
+    const r = Math.floor((z - this.z0) / this.cell);
+    return c < 0 || r < 0 || c >= this.w || r >= this.h ? 1 : this.data[r * this.w + c];
+  }
+  fill(ring: Pt[]): void {
+    let lo = Infinity, hi = -Infinity;
+    for (const [, z] of ring) {
+      lo = Math.min(lo, z);
+      hi = Math.max(hi, z);
+    }
+    const r0 = Math.max(0, Math.floor((lo - this.z0) / this.cell));
+    const r1 = Math.min(this.h - 1, Math.floor((hi - this.z0) / this.cell));
+    for (let r = r0; r <= r1; r++) {
+      const z = this.z0 + (r + 0.5) * this.cell;
+      const xs: number[] = [];
+      for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+        const [xa, za] = ring[i];
+        const [xb, zb] = ring[j];
+        if (za > z !== zb > z) xs.push(xa + ((xb - xa) * (z - za)) / (zb - za));
+      }
+      xs.sort((a, b) => a - b);
+      for (let k = 0; k + 1 < xs.length; k += 2) {
+        const c0 = Math.max(0, Math.floor((xs[k] - this.x0) / this.cell));
+        const c1 = Math.min(this.w - 1, Math.floor((xs[k + 1] - this.x0) / this.cell));
+        for (let c = c0; c <= c1; c++) this.data[r * this.w + c] = 1;
+      }
+    }
+  }
+  line(a: Pt, b: Pt, half: number): void {
+    const dx = b[0] - a[0], dz = b[1] - a[1];
+    const l = Math.hypot(dx, dz) || 1;
+    const nx = (-dz / l) * half, nz = (dx / l) * half;
+    const ex = (dx / l) * half * 0.5, ez = (dz / l) * half * 0.5;
+    this.fill([[a[0] - ex + nx, a[1] - ez + nz], [b[0] + ex + nx, b[1] + ez + nz], [b[0] + ex - nx, b[1] + ez - nz], [a[0] - ex - nx, a[1] - ez - nz]]);
+  }
+}
+
+interface Lot {
+  ring: Pt[];
+  height: number;
+  style: BuildingStyle;
+  seed: number;
 }
 
 export class BuildingSystem {
-  readonly group: THREE.Group;
-  private readonly wallMaterials: Map<BuildingStyle, THREE.MeshStandardMaterial> = new Map();
+  readonly group = new THREE.Group();
+  private readonly chunks = new Map<string, Chunk>();
+  private readonly chunkSize = 640;
+  private readonly heightGrid = new Map<number, { ring: Pt[]; top: number }[]>();
+  private readonly beaconMat = new THREE.PointsMaterial({ color: new THREE.Color(5, 0.25, 0.12), size: 3.2, sizeAttenuation: true, transparent: true, depthWrite: false });
+  private readonly materials: THREE.Material[] = [];
   private buildingCount = 0;
+  private infillCount = 0;
 
-  constructor(
-    scene: THREE.Scene,
-    buildingsData: BuildingsData,
-    terrain: TerrainSystem,
-    textures: ProceduralTextureBank
-  ) {
-    this.group = new THREE.Group();
+  constructor(scene: THREE.Scene, buildingsData: BuildingsData, terrain: TerrainSystem, landuse: LanduseData, roads: RoadsData) {
     this.group.name = 'DaNangBuildings';
-
-    const wallBuckets = new Map<BuildingStyle, GeomBucket>();
-    const roofBucket = createBucket();
-    const rooftopBoxes: { x: number; y: number; z: number; sx: number; sy: number; sz: number; rotY: number }[] = [];
-    const tmpColor = new THREE.Color();
-    const tmpRoof = new THREE.Color();
+    const beacons: number[] = [];
+    const tint = new THREE.Color();
+    const realRings: Pt[][] = [];
 
     for (const b of buildingsData.buildings) {
       if (!b.footprint || b.footprint.length < 3) continue;
-      let ring = cleanRing(b.footprint);
-      if (ring.length < 3) continue;
-
-      const area = signedAreaXZ(ring);
-      if (Math.abs(area) < 10) continue;
-
-      // Centroid & terrain ground check
-      let cx = 0;
-      let cz = 0;
-      let minH = Infinity;
-      for (const [px, pz] of ring) {
-        cx += px;
-        cz += pz;
-        const h = terrain.getTerrainHeight(px, pz);
-        if (h < minH) minH = h;
-      }
-      cx /= ring.length;
-      cz /= ring.length;
-
-      // Exclude footprints overlapping handcrafted landmarks
-      if (this.isExcluded(cx, cz)) continue;
-
-      // Skip buildings sitting strictly in deep water
-      const groundC = terrain.getTerrainHeight(cx, cz);
-      if (groundC < -0.5) continue;
-
-      // Ensure consistent winding in XZ so outward wall normals face out cleanly
-      // With (+X, +Z) coords, if signedAreaXZ < 0, reversing gives consistent orientation
-      if (area > 0) {
-        ring = ring.reverse();
-      }
-
-      const seed = hashStr(b.id || `${cx.toFixed(1)},${cz.toFixed(1)}`);
-      const style: BuildingStyle = b.style in textures.facades ? b.style : 'shophouse';
-      const texSet = textures.facades[style];
-      let bucket = wallBuckets.get(style);
-      if (!bucket) {
-        bucket = createBucket();
-        wallBuckets.set(style, bucket);
-      }
-
-      // Base skirt goes 2m below lowest corner so zero buildings ever float on hillsides!
-      const baseY = Math.min(minH, groundC) - 2.0;
-      const topY = Math.max(0.4, groundC) + Math.max(3.2, b.height || 8);
-      const wallH = topY - baseY;
-
-      // Pick authentic Da Nang wall & roof tint
-      if (b.color && /^#[0-9a-fA-F]{6}$/.test(b.color)) {
-        tmpColor.set(b.color);
-        // Slightly desaturate bright OSM colors so textures stay natural
-        tmpColor.lerp(new THREE.Color('#ebe8e0'), 0.3);
-      } else {
-        const pal = STYLE_WALL_PALETTES[style];
-        tmpColor.set(pal[seed % pal.length]);
-      }
-
-      const roofPal = STYLE_ROOF_PALETTES[style];
-      tmpRoof.set(roofPal[(seed >>> 5) % roofPal.length]);
-
-      // Build side walls with world-scale UVs
-      for (let i = 0; i < ring.length; i++) {
-        const p0 = ring[i];
-        const p1 = ring[(i + 1) % ring.length];
-        const dx = p1[0] - p0[0];
-        const dz = p1[1] - p0[1];
-        const edgeLen = Math.hypot(dx, dz);
-        if (edgeLen < 0.2) continue;
-
-        // With signedAreaXZ < 0 (CCW viewed from +Y), outward normal is (-dz, 0, +dx)
-        const nx = -dz / edgeLen;
-        const nz = dx / edgeLen;
-        const uMax = edgeLen / texSet.tileWidth;
-        const vMax = wallH / texSet.tileHeight;
-
-        const vBase = bucket.pos.length / 3;
-        bucket.pos.push(
-          p0[0], baseY, p0[1],
-          p1[0], baseY, p1[1],
-          p1[0], topY, p1[1],
-          p0[0], topY, p0[1]
-        );
-        bucket.norm.push(
-          nx, 0, nz,
-          nx, 0, nz,
-          nx, 0, nz,
-          nx, 0, nz
-        );
-        bucket.uv.push(
-          0, 0,
-          uMax, 0,
-          uMax, vMax,
-          0, vMax
-        );
-        bucket.col.push(
-          tmpColor.r, tmpColor.g, tmpColor.b,
-          tmpColor.r, tmpColor.g, tmpColor.b,
-          tmpColor.r, tmpColor.g, tmpColor.b,
-          tmpColor.r, tmpColor.g, tmpColor.b
-        );
-        // Outward-facing CCW triangle order: (v0, v1, v2) and (v0, v2, v3)
-        // Cross(p1-p0, (0,H,0)) = (-dz*H, 0, dx*H), matching outward normal (-dz, 0, dx)!
-        bucket.idx.push(vBase, vBase + 1, vBase + 2, vBase, vBase + 2, vBase + 3);
-      }
-
-      // Triangulate roof cleanly using ShapeUtils
-      const contour = ring.map(([x, z]) => new THREE.Vector2(x, -z));
-      const tris = THREE.ShapeUtils.triangulateShape(contour, []);
-      if (tris.length > 0) {
-        const rBase = roofBucket.pos.length / 3;
-        for (const [x, z] of ring) {
-          roofBucket.pos.push(x, topY, z);
-          roofBucket.norm.push(0, 1, 0);
-          roofBucket.uv.push(x * 0.08, z * 0.08);
-          roofBucket.col.push(tmpRoof.r, tmpRoof.g, tmpRoof.b);
-        }
-        for (const [a, bIdx, c] of tris) {
-          const ax = ring[a][0];
-          const az = ring[a][1];
-          const bx = ring[bIdx][0];
-          const bz = ring[bIdx][1];
-          const cxT = ring[c][0];
-          const czT = ring[c][1];
-          // Ensure normal points +Y: (b-a) x (c-a) has y = (bz-az)*(cx-ax) - (bx-ax)*(cz-az)
-          const ny = (bz - az) * (cxT - ax) - (bx - ax) * (czT - az);
-          if (ny >= 0) {
-            roofBucket.idx.push(rBase + a, rBase + bIdx, rBase + c);
-          } else {
-            roofBucket.idx.push(rBase + a, rBase + c, rBase + bIdx);
-          }
-        }
-      }
-
-      // Add subtle rooftop detail boxes (penthouses, AC units, water tanks) on larger/taller buildings
-      if (rooftopBoxes.length < 2200 && Math.abs(area) > 65 && (b.height >= 12 || (seed & 7) === 0)) {
-        const rotY = Math.atan2(ring[1][1] - ring[0][1], ring[1][0] - ring[0][0]);
-        const isTall = b.height >= 28;
-        rooftopBoxes.push({
-          x: cx,
-          y: topY,
-          z: cz,
-          sx: isTall ? Math.min(10, Math.sqrt(Math.abs(area)) * 0.36) : 1.9,
-          sy: isTall ? 3.2 : 1.5,
-          sz: isTall ? Math.min(10, Math.sqrt(Math.abs(area)) * 0.36) : 1.9,
-          rotY,
-        });
-      }
-
-      this.buildingCount++;
+      const ring = cleanRing(b.footprint);
+      if (ring.length < 3 || Math.abs(signedAreaXZ(ring)) < 10) continue;
+      realRings.push(ring);
+      const seed = hashStr(b.id || `${ring[0][0].toFixed(1)},${ring[0][1].toFixed(1)}`);
+      const style: BuildingStyle = b.style in STYLE_ID ? b.style : 'shophouse';
+      const useOsm = b.color && /^#[0-9a-fA-F]{6}$/.test(b.color);
+      if (useOsm) tint.set(b.color!).lerp(new THREE.Color('#ebe8e0'), 0.3);
+      const top = this.addBuilding(terrain, { ring, height: Math.max(3.2, b.height || 8), style, seed }, useOsm ? tint : null);
+      if (top !== null && b.height > 55) beacons.push(ring[0][0], top + 2, ring[0][1]);
     }
 
-    // Create 1 batched mesh per BuildingStyle (<=7 draw calls!)
-    for (const [style, b] of wallBuckets.entries()) {
-      if (b.idx.length === 0) continue;
-      const geo = new THREE.BufferGeometry();
-      geo.setAttribute('position', new THREE.Float32BufferAttribute(b.pos, 3));
-      geo.setAttribute('normal', new THREE.Float32BufferAttribute(b.norm, 3));
-      geo.setAttribute('uv', new THREE.Float32BufferAttribute(b.uv, 2));
-      geo.setAttribute('color', new THREE.Float32BufferAttribute(b.col, 3));
-      geo.setIndex(b.idx);
-      geo.computeBoundingSphere();
-
-      const texSet = textures.facades[style];
-      const isGlass = style === 'hotel' || style === 'commercial';
-      const mat = new THREE.MeshStandardMaterial({
-        map: texSet.map,
-        emissiveMap: texSet.emissiveMap,
-        emissive: isGlass ? new THREE.Color('#ffdca2') : new THREE.Color('#ffb962'),
-        emissiveIntensity: 0.05,
-        roughnessMap: texSet.roughnessMap,
-        roughness: isGlass ? 0.42 : 0.86,
-        metalness: isGlass ? 0.35 : 0.05,
-        vertexColors: true,
-        side: THREE.FrontSide,
-      });
-
-      this.wallMaterials.set(style, mat);
-      const mesh = new THREE.Mesh(geo, mat);
-      mesh.castShadow = true;
-      mesh.receiveShadow = true;
-      mesh.name = `Buildings_${style}`;
-      this.group.add(mesh);
+    for (const lot of this.planInfill(terrain, realRings, landuse, roads)) {
+      if (this.addBuilding(terrain, lot, null) !== null) this.infillCount++;
     }
+    this.flush();
 
-    // Single batched roof mesh
-    if (roofBucket.idx.length > 0) {
-      const rGeo = new THREE.BufferGeometry();
-      rGeo.setAttribute('position', new THREE.Float32BufferAttribute(roofBucket.pos, 3));
-      rGeo.setAttribute('normal', new THREE.Float32BufferAttribute(roofBucket.norm, 3));
-      rGeo.setAttribute('uv', new THREE.Float32BufferAttribute(roofBucket.uv, 2));
-      rGeo.setAttribute('color', new THREE.Float32BufferAttribute(roofBucket.col, 3));
-      rGeo.setIndex(roofBucket.idx);
-      rGeo.computeBoundingSphere();
-
-      const rMat = new THREE.MeshStandardMaterial({
-        map: textures.roofTile,
-        roughness: 0.84,
-        metalness: 0.12,
-        vertexColors: true,
-        side: THREE.FrontSide,
-      });
-      const rMesh = new THREE.Mesh(rGeo, rMat);
-      rMesh.castShadow = false;
-      rMesh.receiveShadow = true;
-      rMesh.name = 'BuildingRoofs';
-      this.group.add(rMesh);
+    if (beacons.length) {
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.Float32BufferAttribute(beacons, 3));
+      const pts = new THREE.Points(g, this.beaconMat);
+      pts.name = 'AviationBeacons';
+      this.group.add(pts);
     }
-
-    // Instanced rooftop penthouses / water tanks
-    if (rooftopBoxes.length > 0) {
-      const boxGeo = new THREE.BoxGeometry(1, 1, 1);
-      boxGeo.translate(0, 0.5, 0);
-      const boxMat = new THREE.MeshStandardMaterial({
-        color: '#b8bec2',
-        roughness: 0.55,
-        metalness: 0.38,
-      });
-      const inst = new THREE.InstancedMesh(boxGeo, boxMat, rooftopBoxes.length);
-      inst.name = 'RooftopDetails';
-      const dummy = new THREE.Object3D();
-      for (let i = 0; i < rooftopBoxes.length; i++) {
-        const d = rooftopBoxes[i];
-        dummy.position.set(d.x, d.y, d.z);
-        dummy.rotation.set(0, d.rotY, 0);
-        dummy.scale.set(d.sx, d.sy, d.sz);
-        dummy.updateMatrix();
-        inst.setMatrixAt(i, dummy.matrix);
-      }
-      inst.instanceMatrix.needsUpdate = true;
-      this.group.add(inst);
-    }
-
     scene.add(this.group);
   }
 
-  private isExcluded(x: number, z: number): boolean {
-    for (const ex of HERO_EXCLUSIONS) {
-      if (Math.hypot(x - ex.x, z - ex.z) <= ex.r) return true;
+  /** OSM covers only part of Da Nang's housing; fill empty street frontage with tube houses so districts read as a real city */
+  private planInfill(terrain: TerrainSystem, real: Pt[][], landuse: LanduseData, roads: RoadsData): Lot[] {
+    const occ = new Occupancy(-5200, -5200, 2700, 6000);
+    for (const r of real) occ.fill(r);
+    for (const a of landuse.areas) {
+      if (['park', 'beach', 'forest', 'grass', 'airport', 'plaza', 'pier'].includes(a.kind) && a.polygon.length >= 3) occ.fill(a.polygon);
     }
-    return false;
+    for (const r of roads.roads) {
+      const half = (r.width || 7) / 2 + (r.cls === 'runway' ? 170 : r.cls === 'service' || r.cls === 'footway' ? 0.8 : 2.2);
+      for (let i = 1; i < r.points.length; i++) occ.line(r.points[i - 1], r.points[i], half);
+    }
+    for (const e of HERO_EXCLUSIONS) {
+      const n = 12;
+      occ.fill(Array.from({ length: n }, (_, i): Pt => [e.x + Math.cos((i / n) * 6.283) * (e.r + 22), e.z + Math.sin((i / n) * 6.283) * (e.r + 22)]));
+    }
+    occ.fill([[-3600, -150], [-2380, -150], [-2380, 3700], [-3600, 3700]]); // airport apron
+
+    const cap = quality.level === 'high' ? 15000 : quality.level === 'medium' ? 10000 : 5500;
+    const lots: Lot[] = [];
+    const usable = roads.roads
+      .filter((r) => !r.bridge && ['residential', 'tertiary', 'secondary', 'primary'].includes(r.cls) && r.points.length >= 2)
+      .map((r) => ({ r, d: Math.hypot(r.points[0][0] - 200, r.points[0][1]) }))
+      .sort((a, b) => a.d - b.d);
+    let n = 7;
+    const rnd = () => {
+      n = (Math.imul(n, 1664525) + 1013904223) >>> 0;
+      return n / 4294967296;
+    };
+    for (const { r } of usable) {
+      if (lots.length >= cap) break;
+      const major = r.cls !== 'residential';
+      const half = (r.width || 7) / 2;
+      for (let i = 1; i < r.points.length; i++) {
+        const [ax, az] = r.points[i - 1];
+        const [bx, bz] = r.points[i];
+        const L = Math.hypot(bx - ax, bz - az);
+        if (L < 9) continue;
+        const tx = (bx - ax) / L, tz = (bz - az) / L;
+        for (const side of [-1, 1]) {
+          const nx = -tz * side, nz = tx * side;
+          let s = 3 + rnd() * 3;
+          while (s < L - 4) {
+            const f = (major ? 5 : 4.3) + rnd() * 2.8;
+            const depth = 11 + rnd() * 8;
+            const set = half + 2.5 + rnd() * 0.5;
+            if (s + f > L - 1) break;
+            const x0 = ax + tx * s + nx * set, z0 = az + tz * s + nz * set;
+            let free = true;
+            for (let u = 0; free && u <= 2; u++) {
+              for (let v = 0; v <= 5; v++) {
+                const px = x0 + tx * f * (u * 0.46 + 0.04) + nx * depth * (v / 5) * 0.98;
+                const pz = z0 + tz * f * (u * 0.46 + 0.04) + nz * depth * (v / 5) * 0.98;
+                if (occ.get(px, pz)) {
+                  free = false;
+                  break;
+                }
+              }
+            }
+            if (free) {
+              const h = terrain.getTerrainHeight(x0, z0);
+              const h2 = terrain.getTerrainHeight(x0 + nx * depth, z0 + nz * depth);
+              free = h > 1.0 && h < 16 && h2 > 1.0 && Math.abs(h - h2) < 3 && rnd() > 0.07;
+            }
+            if (free) {
+              const ring: Pt[] = [[x0, z0], [x0 + tx * f, z0 + tz * f], [x0 + tx * f + nx * depth, z0 + tz * f + nz * depth], [x0 + nx * depth, z0 + nz * depth]];
+              occ.fill([[x0 + nx, z0 + nz], [x0 + tx * f * 0.98 + nx, z0 + tz * f * 0.98 + nz], ring[2], ring[3]]);
+              const floors = major ? 2 + Math.floor(rnd() * 4.5) : 1 + Math.floor(rnd() * 3.6);
+              lots.push({ ring, height: 3.9 + (floors - 1) * 3.4 + 0.5, style: rnd() < (major ? 0.85 : 0.55) ? 'shophouse' : 'residential', seed: Math.floor(rnd() * 4294967295) });
+              if (lots.length >= cap) return lots;
+            }
+            s += free ? f + (rnd() < 0.12 ? 1.5 : 0.02) : 3;
+          }
+        }
+      }
+    }
+    return lots;
+  }
+
+  private chunkFor(x: number, z: number): Chunk {
+    const key = `${Math.floor(x / this.chunkSize)},${Math.floor(z / this.chunkSize)}`;
+    let c = this.chunks.get(key);
+    if (!c) {
+      c = { wall: newBucket(), flat: newBucket(), tile: newBucket(), metal: newBucket(), prop: newBucket() };
+      this.chunks.set(key, c);
+    }
+    return c;
+  }
+
+  private quad(b: Bucket, p: number[], n: [number, number, number], uv: number[], c: THREE.Color, extra?: [number, number, number, number]): void {
+    const v = b.pos.length / 3;
+    b.pos.push(...p);
+    for (let i = 0; i < 4; i++) {
+      b.norm.push(n[0], n[1], n[2]);
+      b.col.push(c.r, c.g, c.b);
+      if (extra) b.b.push(extra[0], extra[1], extra[2], extra[3]);
+    }
+    b.uv.push(...uv);
+    b.idx.push(v, v + 1, v + 2, v, v + 2, v + 3);
+  }
+
+  /** Oriented box; walls carry facade attributes when `extra` is given */
+  private box(b: Bucket, cx: number, y: number, cz: number, sx: number, sy: number, sz: number, ax: number, az: number, c: THREE.Color, seed?: number): void {
+    const bxx = -az, bxz = ax;
+    const P = (u: number, v: number): Pt => [cx + ax * u * sx * 0.5 + bxx * v * sz * 0.5, cz + az * u * sx * 0.5 + bxz * v * sz * 0.5];
+    const r = [P(-1, 1), P(1, 1), P(1, -1), P(-1, -1)];
+    for (let i = 0; i < 4; i++) {
+      const p = r[i], q = r[(i + 1) % 4];
+      const dx = q[0] - p[0], dz = q[1] - p[1];
+      const l = Math.hypot(dx, dz);
+      this.quad(b, [p[0], y, p[1], q[0], y, q[1], q[0], y + sy, q[1], p[0], y + sy, p[1]], [-dz / l, 0, dx / l], [0, 0, l, 0, l, sy, 0, sy], c, seed === undefined ? undefined : [0, seed, 1.0, 50]);
+    }
+    this.quad(b, [r[0][0], y + sy, r[0][1], r[1][0], y + sy, r[1][1], r[2][0], y + sy, r[2][1], r[3][0], y + sy, r[3][1]], [0, 1, 0], [0, 0, sx, 0, sx, sz, 0, sz], c, seed === undefined ? undefined : [0, seed, 1.0, 50]);
+  }
+
+  private tank(b: Bucket, x: number, y: number, z: number, ax: number, az: number, steel: THREE.Color): void {
+    // Horizontal stainless water tank on a stand: the signature of every Vietnamese rooftop
+    const R = 0.62, L = 1.9, n = 10;
+    const bx = -az, bz = ax;
+    for (let i = 0; i < n; i++) {
+      const a0 = (i / n) * Math.PI * 2, a1 = ((i + 1) / n) * Math.PI * 2;
+      const v = b.pos.length / 3;
+      for (const [a, s] of [[a0, -1], [a0, 1], [a1, 1], [a1, -1]] as Pt[]) {
+        const u = Math.cos(a) * R, w = Math.sin(a) * R;
+        b.pos.push(x + bx * u + ax * s * L * 0.5, y + 1.35 + w, z + bz * u + az * s * L * 0.5);
+        b.norm.push(bx * Math.cos(a), Math.sin(a), bz * Math.cos(a));
+        b.uv.push(0, 0);
+        b.col.push(steel.r, steel.g, steel.b);
+      }
+      b.idx.push(v, v + 2, v + 1, v, v + 3, v + 2);
+      for (const s of [-1, 1]) {
+        const e = b.pos.length / 3;
+        for (const [r, a] of [[0, 0], [R, a0], [R, a1]] as Pt[]) {
+          b.pos.push(x + bx * Math.cos(a) * r + ax * s * (L * 0.5 + (r ? 0 : 0.16)), y + 1.35 + Math.sin(a) * r, z + bz * Math.cos(a) * r + az * s * (L * 0.5 + (r ? 0 : 0.16)));
+          b.norm.push(ax * s, 0, az * s);
+          b.uv.push(0, 0);
+          b.col.push(steel.r * 0.9, steel.g * 0.9, steel.b * 0.9);
+        }
+        if (s > 0) b.idx.push(e, e + 2, e + 1);
+        else b.idx.push(e, e + 1, e + 2);
+      }
+    }
+    this.box(b, x, y, z, 1.5, 0.75, 0.9, ax, az, new THREE.Color(0.1, 0.1, 0.1));
+  }
+
+  private addBuilding(terrain: TerrainSystem, lot: Lot, override: THREE.Color | null): number | null {
+    let { ring } = lot;
+    const { style, seed, height } = lot;
+    let cx = 0, cz = 0, minH = Infinity;
+    for (const [x, z] of ring) {
+      cx += x / ring.length;
+      cz += z / ring.length;
+      minH = Math.min(minH, terrain.getTerrainHeight(x, z));
+    }
+    if (this.isExcluded(cx, cz)) return null;
+    const groundC = terrain.getTerrainHeight(cx, cz);
+    if (groundC < -0.5) return null;
+    const area = signedAreaXZ(ring);
+    if (area > 0) ring = [...ring].reverse(); // consistent outward winding
+
+    const chunk = this.chunkFor(cx, cz);
+    const wallPal = STYLE_WALL_PALETTES[style];
+    const wall = override ? override.clone() : new THREE.Color(wallPal[seed % wallPal.length]);
+    // Sun-bleached paint: pull storybook pastels toward believable masonry reflectance
+    const lum = wall.r * 0.3 + wall.g * 0.6 + wall.b * 0.1;
+    const fade = 0.72 + ((seed >>> 9) % 100) / 420;
+    wall.setRGB((wall.r * 0.82 + lum * 0.18) * fade * 0.82, (wall.g * 0.82 + lum * 0.18) * fade * 0.82, (wall.b * 0.82 + lum * 0.18) * fade * 0.82);
+
+    const base = Math.max(0.4, Math.min(groundC, minH + 1.2));
+    const foot = Math.min(minH, groundC) - 2;
+    const topY = Math.max(0.4, groundC) + height;
+    const A = Math.abs(area);
+    const s01 = (seed % 9973) / 9973;
+    const pitched = ring.length === 4 && A < 420 && height < 16 && (style === 'religious' || style === 'industrial' || ((seed >>> 7) % 100) < (style === 'residential' ? 58 : 34));
+    const parapet = pitched ? 0 : style === 'hotel' || style === 'commercial' ? 1.3 : 0.95;
+    const H = topY + parapet - base;
+    const sid = STYLE_ID[style];
+
+    for (let i = 0; i < ring.length; i++) {
+      const p = ring[i], q = ring[(i + 1) % ring.length];
+      const dx = q[0] - p[0], dz = q[1] - p[1];
+      const l = Math.hypot(dx, dz);
+      if (l < 0.2) continue;
+      const n: [number, number, number] = [-dz / l, 0, dx / l];
+      const yt = topY + parapet;
+      this.quad(chunk.wall, [p[0], foot, p[1], q[0], foot, q[1], q[0], yt, q[1], p[0], yt, p[1]], n, [0, foot - base, l, foot - base, l, H, 0, H], wall, [sid, s01, l, H]);
+    }
+
+    if (pitched) this.pitchedRoof(chunk, ring, topY, style, seed, wall, s01);
+    else {
+      const roofPal = new THREE.Color().setScalar(0.9 + s01 * 0.9);
+      roofPal.multiply(new THREE.Color(1.05, 1.0, 0.94));
+      const tris = THREE.ShapeUtils.triangulateShape(ring.map(([x, z]) => new THREE.Vector2(x, -z)), []);
+      const f = chunk.flat;
+      const v = f.pos.length / 3;
+      for (const [x, z] of ring) {
+        f.pos.push(x, topY, z);
+        f.norm.push(0, 1, 0);
+        f.uv.push(x / 4, z / 4);
+        f.col.push(roofPal.r, roofPal.g, roofPal.b);
+      }
+      for (const [a, b, c] of tris) {
+        const ny = (ring[b][1] - ring[a][1]) * (ring[c][0] - ring[a][0]) - (ring[b][0] - ring[a][0]) * (ring[c][1] - ring[a][1]);
+        if (ny >= 0) f.idx.push(v + a, v + b, v + c);
+        else f.idx.push(v + a, v + c, v + b);
+      }
+      // Parapet: inner face and coping
+      const t = 0.24;
+      const inner: Pt[] = ring.map((p, i) => {
+        const a = ring[(i + ring.length - 1) % ring.length], b = ring[(i + 1) % ring.length];
+        const l1 = Math.hypot(p[0] - a[0], p[1] - a[1]) || 1, l2 = Math.hypot(b[0] - p[0], b[1] - p[1]) || 1;
+        const n1x = -(p[1] - a[1]) / l1, n1z = (p[0] - a[0]) / l1, n2x = -(b[1] - p[1]) / l2, n2z = (b[0] - p[0]) / l2;
+        const k = t / Math.max(0.35, 1 + n1x * n2x + n1z * n2z);
+        return [p[0] - (n1x + n2x) * k, p[1] - (n1z + n2z) * k];
+      });
+      const cop = wall.clone().multiplyScalar(0.9);
+      for (let i = 0; i < ring.length; i++) {
+        const j = (i + 1) % ring.length;
+        const p = inner[i], q = inner[j], P = ring[i], Q = ring[j];
+        const l = Math.hypot(q[0] - p[0], q[1] - p[1]);
+        if (l < 0.3) continue;
+        const yt = topY + parapet;
+        const nx = (q[1] - p[1]) / l, nz = -(q[0] - p[0]) / l;
+        this.quad(chunk.wall, [q[0], topY, q[1], p[0], topY, p[1], p[0], yt, p[1], q[0], yt, q[1]], [nx, 0, nz], [0, 2, l, 2, l, 2 + parapet, 0, 2 + parapet], cop, [0, s01, 1, 50]);
+        this.quad(chunk.wall, [P[0], yt, P[1], Q[0], yt, Q[1], q[0], yt, q[1], p[0], yt, p[1]], [0, 1, 0], [0, 6, l, 6, l, 6.2, 0, 6.2], cop, [0, s01, 1, 50]);
+      }
+      this.roofProps(chunk, ring, cx, cz, topY, A, height, style, seed, s01, wall);
+    }
+
+    // Index footprint for camera collision
+    const entry = { ring, top: topY + parapet };
+    let x0 = Infinity, x1 = -Infinity, z0 = Infinity, z1 = -Infinity;
+    for (const [x, z] of ring) {
+      x0 = Math.min(x0, x); x1 = Math.max(x1, x); z0 = Math.min(z0, z); z1 = Math.max(z1, z);
+    }
+    for (let gx = Math.floor(x0 / 40); gx <= Math.floor(x1 / 40); gx++) {
+      for (let gz = Math.floor(z0 / 40); gz <= Math.floor(z1 / 40); gz++) {
+        const key = (gx + 5000) * 10000 + gz + 5000;
+        const list = this.heightGrid.get(key);
+        if (list) list.push(entry);
+        else this.heightGrid.set(key, [entry]);
+      }
+    }
+    this.buildingCount++;
+    return topY + parapet;
+  }
+
+  private pitchedRoof(chunk: Chunk, ring: Pt[], y: number, style: BuildingStyle, seed: number, wall: THREE.Color, s01: number): void {
+    // Orient so edge 0-1 is the long side; ridge runs parallel to it
+    const len = (i: number) => Math.hypot(ring[(i + 1) % 4][0] - ring[i][0], ring[(i + 1) % 4][1] - ring[i][1]);
+    const r = len(0) + len(2) >= len(1) + len(3) ? ring : [ring[1], ring[2], ring[3], ring[0]];
+    const span = (Math.hypot(r[2][0] - r[1][0], r[2][1] - r[1][1]) + Math.hypot(r[3][0] - r[0][0], r[3][1] - r[0][1])) / 2;
+    const isMetal = style === 'industrial' || (style !== 'religious' && (seed >>> 13) % 100 < 58);
+    const rise = span * (isMetal ? 0.16 : style === 'religious' ? 0.5 : 0.3);
+    const mid = (a: Pt, b: Pt): Pt => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+    const m1 = mid(r[1], r[2]), m0 = mid(r[3], r[0]);
+    const o = 0.45; // eaves overhang
+    const b = isMetal ? chunk.metal : chunk.tile;
+    const metals = [[0.8, 1.6, 2.6], [2.9, 0.9, 0.7], [1.9, 1.95, 1.95], [1.1, 1.9, 1.4], [2.5, 2.4, 2.2]];
+    const mc = metals[(seed >>> 17) % metals.length];
+    const col = isMetal ? new THREE.Color(mc[0], mc[1], mc[2]) : new THREE.Color().setScalar(0.7 + s01 * 0.55);
+    const slope = (a: Pt, c: Pt, d: Pt, e: Pt) => {
+      // a-c: eave edge, d-e: ridge edge
+      const L = Math.hypot(c[0] - a[0], c[1] - a[1]) || 1;
+      const ux = (c[0] - a[0]) / L, uz = (c[1] - a[1]) / L;
+      const nx = -uz, nz = ux; // outward
+      const drop = (o * rise) / (span / 2);
+      const n = new THREE.Vector3(nx * rise, span / 2, nz * rise).normalize();
+      const sl = Math.hypot(span / 2 + o, rise);
+      this.quad(
+        b,
+        [a[0] + nx * o - ux * 0.3, y - drop, a[1] + nz * o - uz * 0.3, c[0] + nx * o + ux * 0.3, y - drop, c[1] + nz * o + uz * 0.3, d[0] + ux * 0.3, y + rise, d[1] + uz * 0.3, e[0] - ux * 0.3, y + rise, e[1] - uz * 0.3],
+        [n.x, n.y, n.z],
+        [0, 0, L / 2.6, 0, L / 2.6, sl / 2.6, 0, sl / 2.6],
+        col
+      );
+    };
+    slope(r[0], r[1], m1, m0);
+    slope(r[2], r[3], m0, m1);
+    for (const [p, q, m] of [[r[1], r[2], m1], [r[3], r[0], m0]] as [Pt, Pt, Pt][]) {
+      const dx = q[0] - p[0], dz = q[1] - p[1];
+      const l = Math.hypot(dx, dz) || 1;
+      this.quad(chunk.wall, [p[0], y, p[1], q[0], y, q[1], m[0], y + rise, m[1], m[0], y + rise, m[1]], [-dz / l, 0, dx / l], [0, 6, l, 6, l / 2, 6 + rise, l / 2, 6 + rise], wall, [0, s01, 1, 50]);
+    }
+  }
+
+  private roofProps(chunk: Chunk, ring: Pt[], cx: number, cz: number, y: number, area: number, height: number, style: BuildingStyle, seed: number, s01: number, wall: THREE.Color): void {
+    const l0 = Math.hypot(ring[1][0] - ring[0][0], ring[1][1] - ring[0][1]) || 1;
+    const ax = (ring[1][0] - ring[0][0]) / l0, az = (ring[1][1] - ring[0][1]) / l0;
+    const bx = -az, bz = ax;
+    const R = Math.sqrt(area);
+    const at = (u: number, v: number): Pt => [cx + ax * u * R + bx * v * R, cz + az * u * R + bz * v * R];
+    const rnd = (k: number) => (((seed >>> (k % 17)) ^ (seed * (k + 3))) >>> 0) % 1000 / 1000;
+    const steel = new THREE.Color(0.62, 0.63, 0.64);
+    const inside = ([x, z]: Pt) => pointIn(x, z, ring);
+    if (style === 'hotel' || style === 'commercial') {
+      if (area > 90) {
+        const hh = height > 28 ? 4.2 : 2.8;
+        this.box(chunk.wall, cx, y, cz, R * 0.42, hh, R * 0.3, ax, az, wall.clone().multiplyScalar(0.85), s01);
+        if (height > 28) this.box(chunk.wall, cx + ax * R * 0.06, y + hh, cz + az * R * 0.06, R * 0.18, 2.4, R * 0.16, ax, az, wall.clone().multiplyScalar(0.7), s01);
+      }
+      const units = Math.min(7, Math.floor(area / 80));
+      for (let i = 0; i < units; i++) {
+        const p = at((rnd(i) - 0.5) * 0.75, i % 2 ? 0.3 : -0.3);
+        if (inside(p)) this.box(chunk.prop, p[0], y + 0.25, p[1], 1.9, 1.5, 1.2, ax, az, new THREE.Color(0.42, 0.43, 0.43));
+      }
+      return;
+    }
+    if (area > 26 && rnd(1) < 0.7) {
+      const p = at(0.0, rnd(2) < 0.5 ? 0.28 : -0.28);
+      if (inside(p)) this.box(chunk.wall, p[0], y, p[1], Math.min(3.2, R * 0.42), 2.5, Math.min(3.6, R * 0.4), ax, az, wall, s01);
+    }
+    if (rnd(3) < 0.72) {
+      const p = at((rnd(4) - 0.5) * 0.2, (rnd(5) - 0.5) * 0.35);
+      if (inside(p)) this.tank(chunk.prop, p[0], y, p[1], ax, az, steel);
+    }
+    if (rnd(6) < 0.4) {
+      const p = at(0.12, (rnd(7) - 0.5) * 0.6);
+      if (inside(p)) this.box(chunk.prop, p[0], y + 0.1, p[1], 0.9, 0.7, 0.35, ax, az, new THREE.Color(0.6, 0.6, 0.58));
+    }
+  }
+
+  private flush(): void {
+    const S = Assets.surfaces;
+    const surf = (name: 'concrete' | 'rooftile' | 'corrugated', o: THREE.MeshStandardMaterialParameters) =>
+      new THREE.MeshStandardMaterial({ map: S[name].diff, normalMap: S[name].nor, roughnessMap: S[name].arm, vertexColors: true, ...o });
+    const mats: Record<LayerName, THREE.MeshStandardMaterial> = {
+      wall: createFacadeMaterial(),
+      flat: surf('concrete', { roughness: 1.4, color: new THREE.Color(1.6, 1.6, 1.6) }),
+      tile: surf('rooftile', { roughness: 1 }),
+      metal: surf('corrugated', { roughness: 1.1, metalness: 0.25, side: THREE.DoubleSide }),
+      prop: new THREE.MeshStandardMaterial({ vertexColors: true, metalness: 0.72, roughness: 0.34 }),
+    };
+    this.materials.push(...Object.values(mats));
+    for (const c of this.chunks.values()) {
+      for (const k of Object.keys(c) as LayerName[]) {
+        const b = c[k];
+        if (!b.idx.length) continue;
+        const g = new THREE.BufferGeometry();
+        g.setAttribute('position', new THREE.Float32BufferAttribute(b.pos, 3));
+        g.setAttribute('normal', new THREE.Float32BufferAttribute(b.norm, 3));
+        g.setAttribute('uv', new THREE.Float32BufferAttribute(b.uv, 2));
+        g.setAttribute('color', new THREE.Float32BufferAttribute(b.col, 3));
+        if (b.b.length) g.setAttribute('aB', new THREE.Float32BufferAttribute(b.b, 4));
+        g.setIndex(b.idx);
+        g.computeBoundingSphere();
+        const m = new THREE.Mesh(g, mats[k]);
+        m.castShadow = k !== 'flat';
+        m.receiveShadow = true;
+        m.matrixAutoUpdate = false;
+        m.name = `Buildings_${k}`;
+        this.group.add(m);
+      }
+    }
+    this.chunks.clear();
+  }
+
+  private isExcluded(x: number, z: number): boolean {
+    return HERO_EXCLUSIONS.some((e) => Math.hypot(x - e.x, z - e.z) <= e.r);
+  }
+
+  /** Roof elevation at a point, or -Infinity in the open. Used to keep the camera out of walls. */
+  getRoofHeight(x: number, z: number): number {
+    const list = this.heightGrid.get((Math.floor(x / 40) + 5000) * 10000 + Math.floor(z / 40) + 5000);
+    let top = -Infinity;
+    if (list) for (const e of list) if (e.top > top && pointIn(x, z, e.ring)) top = e.top;
+    return top;
   }
 
   update(nightFactor: number): void {
-    // Smoothly ignite lit apartment, shophouse & hotel windows at dusk/night (soft natural intensities)
-    const glow = Math.pow(nightFactor, 0.85);
-    for (const [style, mat] of this.wallMaterials.entries()) {
-      const maxGlow = style === 'hotel' ? 0.92 : style === 'commercial' ? 0.86 : 0.78;
-      mat.emissiveIntensity = THREE.MathUtils.lerp(0.02, maxGlow, glow);
-    }
+    facadeUniforms.uNight.value = nightFactor;
+    this.beaconMat.opacity = nightFactor;
   }
 
-  getStats(): { buildings: number } {
-    return { buildings: this.buildingCount };
+  getStats(): { buildings: number; infill: number } {
+    return { buildings: this.buildingCount - this.infillCount, infill: this.infillCount };
   }
 
   dispose(): void {
-    this.group.traverse((obj) => {
-      if (obj instanceof THREE.Mesh) {
-        obj.geometry.dispose();
-        if (obj.material instanceof THREE.Material) {
-          obj.material.dispose();
-        }
-      }
+    this.group.traverse((o) => {
+      if (o instanceof THREE.Mesh || o instanceof THREE.Points) o.geometry.dispose();
     });
+    this.materials.forEach((m) => m.dispose());
+    this.beaconMat.dispose();
   }
+}
+
+function pointIn(x: number, z: number, ring: Pt[]): boolean {
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const [xi, zi] = ring[i];
+    const [xj, zj] = ring[j];
+    if (zi > z !== zj > z && x < ((xj - xi) * (z - zi)) / (zj - zi) + xi) inside = !inside;
+  }
+  return inside;
 }

@@ -1,6 +1,10 @@
 import * as THREE from 'three';
 import { LANDMARKS, latLonToWorld } from './core/geo';
 import type { BridgeDeckSpan, TravelMode, WorldQuery } from './core/types';
+import { Assets } from './render/Assets';
+import { PostPipeline } from './render/PostPipeline';
+import { quality } from './render/quality';
+import { installShaderPatches } from './render/shaderPatches';
 import { WorldLoader } from './world/WorldLoader';
 import { WorldManager } from './world/WorldManager';
 import { LandmarksManager } from './landmarks/LandmarksManager';
@@ -65,6 +69,10 @@ class WorldQueryProxy implements WorldQuery {
     return this.target ? this.target.isWater(x, z) : false;
   }
 
+  public getRoofHeight(x: number, z: number): number {
+    return this.target ? this.target.getRoofHeight(x, z) : -Infinity;
+  }
+
   public getNearestRoadName(x: number, z: number): string {
     return this.target ? this.target.getNearestRoadName(x, z) : 'Đà Nẵng';
   }
@@ -96,6 +104,13 @@ export class DaNangApp {
   private readonly worldProxy = new WorldQueryProxy();
   private readonly gameplay: GameplayController;
 
+  private readonly post: PostPipeline;
+  private pixelRatio = 1;
+  private needsSkyBake = true;
+  private frameDt = 0.016;
+  private slowFrames = 0;
+  private fastFrames = 0;
+  private avgMs = 16;
   private world: WorldManager | null = null;
   private landmarks: LandmarksManager | null = null;
   private rafId: number | null = null;
@@ -105,26 +120,33 @@ export class DaNangApp {
   private disposed = false;
 
   constructor(container: HTMLElement) {
+    installShaderPatches();
     this.container = container;
 
     const width = Math.max(1, container.clientWidth || window.innerWidth);
     const height = Math.max(1, container.clientHeight || window.innerHeight);
 
     this.renderer = new THREE.WebGLRenderer({
-      antialias: true,
+      antialias: false, // MSAA happens in the HDR scene target
       powerPreference: 'high-performance',
     });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.pixelRatio = Math.min(window.devicePixelRatio || 1, quality.pixelRatioCap);
+    this.renderer.setPixelRatio(this.pixelRatio);
     this.renderer.setSize(width, height);
-    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.08;
+    this.renderer.toneMapping = THREE.NoToneMapping; // graded in PostPipeline
+    this.renderer.info.autoReset = false;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     container.appendChild(this.renderer.domElement);
+    this.post = new PostPipeline();
+    this.post.setSize(width * this.pixelRatio, height * this.pixelRatio);
+    this.renderer.domElement.addEventListener('webglcontextrestored', () => {
+      this.world?.sky.handleContextRestored();
+      this.needsSkyBake = true;
+    });
 
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color('#8ec5eb');
 
     // Sky dome radius in SkySystem is 48000, so far plane must clear it comfortably
     this.camera = new THREE.PerspectiveCamera(58, width / height, 0.5, 62000);
@@ -142,12 +164,21 @@ export class DaNangApp {
       this.gameplay.setLoadingProgress(0.03, 'Connecting to Da Nang geospatial datasets…');
 
       const loader = new WorldLoader();
+      let dataPct = 0;
+      let texPct = 0;
+      const show = (label?: string) => {
+        if (!this.disposed) this.gameplay.setLoadingProgress(Math.max(0.04, dataPct * 0.42 + texPct * 0.36), label ?? 'Streaming photographic materials…');
+      };
+      const texturesReady = Assets.load((f) => {
+        texPct = f;
+        show();
+      });
       const data = await loader.loadAll((progress) => {
         if (this.disposed) return;
-        // Reserve 0..78% for data download, 78..100% for 3D scene construction
-        const mapped = Math.min(0.78, Math.max(0.04, (progress.percent / 100) * 0.78));
-        this.gameplay.setLoadingProgress(mapped, progress.stage || `Loading layer ${progress.loaded}/${progress.total}…`);
+        dataPct = Math.min(1, progress.percent / 100);
+        show(progress.stage);
       });
+      await texturesReady;
       if (this.disposed) return;
 
       this.gameplay.setLoadingProgress(0.82, 'Sculpting Son Tra terrain, Han River & city skyline…');
@@ -199,7 +230,9 @@ export class DaNangApp {
     const tick = (now: number) => {
       if (this.disposed) return;
       this.rafId = requestAnimationFrame(tick);
-      const dt = Math.min(0.05, Math.max(0.001, (now - this.lastTimeMs) / 1000));
+      const rawMs = now - this.lastTimeMs;
+      const dt = Math.min(0.05, Math.max(0.001, rawMs / 1000));
+      if (this.ready) this.adaptResolution(rawMs);
       this.lastTimeMs = now;
       if (this.ready) {
         this.advance(dt, now);
@@ -213,14 +246,63 @@ export class DaNangApp {
     this.elapsed += dt;
     this.gameplay.update(dt, this.elapsed, nowMs);
     if (this.world) {
-      this.world.update(dt, this.camera.position);
-      this.landmarks?.update(dt, this.elapsed, this.world.getNightFactor());
+      this.frameDt = dt;
+      this.updateNearPlane();
+      this.world.update(dt, this.camera);
+      this.landmarks?.update(dt, this.elapsed, this.world.getNightFactor(), this.camera);
     }
   }
 
   private renderFrame(): void {
-    this.renderer.render(this.scene, this.camera);
+    this.renderer.info.reset();
+    if (!this.world) {
+      this.renderer.setRenderTarget(null);
+      this.renderer.clear();
+      return;
+    }
+    const { sky, water } = this.world;
+    this.camera.updateMatrixWorld();
+    sky.prerender(this.renderer, this.frameDt, this.needsSkyBake);
+    this.needsSkyBake = false;
+    const w = this.renderer.domElement.width, h = this.renderer.domElement.height;
+    water.renderReflection(this.renderer, this.scene, this.camera, [sky.skyMesh, this.world.terrain.mesh, this.world.roads.group, ...(this.landmarks ? [this.landmarks.ambientLife.trafficGroup] : [])], w, h);
+    this.post.render(this.renderer, this.scene, this.camera, {
+      sunDir: sky.state.sunDir,
+      exposure: sky.state.exposure,
+      night: sky.state.nightFactor,
+      time: this.elapsed,
+    });
   }
+
+  /** Pushing the near plane out with altitude keeps depth precision high over the whole bay */
+  private updateNearPlane(): void {
+    const p = this.camera.position;
+    const clear = p.y - Math.max(0, this.worldProxy.getSurfaceHeight(p.x, p.z));
+    const near = THREE.MathUtils.clamp(clear * 0.06, 0.35, 4);
+    if (Math.abs(near - this.camera.near) > this.camera.near * 0.1) {
+      this.camera.near = near;
+      this.camera.updateProjectionMatrix();
+    }
+  }
+
+  /** Dynamic resolution: trades pixels for frame rate on weaker GPUs, and climbs back when there is headroom */
+  private adaptResolution(ms: number): void {
+    if (ms > 250 || document.hidden) return; // tab switch or one-off hitch
+    this.avgMs += (ms - this.avgMs) * 0.06;
+    this.slowFrames = this.avgMs > 27 ? this.slowFrames + 1 : 0;
+    this.fastFrames = this.avgMs < 18 ? this.fastFrames + 1 : 0;
+    const cap = Math.min(window.devicePixelRatio || 1, quality.pixelRatioCap);
+    let next = this.pixelRatio;
+    if (this.slowFrames > 45) next = Math.max(Math.min(0.6, cap), this.pixelRatio * 0.85);
+    else if (this.fastFrames > 420 && this.pixelRatio < cap && !this.downshifted) next = Math.min(cap, this.pixelRatio * 1.12);
+    if (next === this.pixelRatio) return;
+    if (next < this.pixelRatio) this.downshifted = true;
+    this.pixelRatio = next;
+    this.slowFrames = this.fastFrames = 0;
+    this.renderer.setPixelRatio(next);
+    this.handleResize();
+  }
+  private downshifted = false;
 
   private readonly handleResize = (): void => {
     const width = Math.max(1, this.container.clientWidth || window.innerWidth);
@@ -228,9 +310,11 @@ export class DaNangApp {
     this.camera.aspect = width / height;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(width, height);
+    this.post.setSize(width * this.pixelRatio, height * this.pixelRatio);
   };
 
   private installDebugHook(): void {
+    if (import.meta.env.DEV) (window as unknown as { __app: DaNangApp }).__app = this;
     window.__DANANG__ = {
       isReady: () => this.ready,
       teleport: (id: string) => {
@@ -260,7 +344,8 @@ export class DaNangApp {
         this.gameplay.setManualCamera(x, y, z, tx, ty, tz);
         this.camera.position.set(x, y, z);
         this.camera.lookAt(tx, ty, tz);
-        this.world?.update(0.001, this.camera.position);
+        this.updateNearPlane();
+        this.world?.update(0.001, this.camera);
         this.renderFrame();
       },
       clearCamera: () => {
@@ -307,6 +392,8 @@ export class DaNangApp {
         ready: this.ready,
         world: this.world?.getStats() ?? null,
         landmarks: this.landmarks?.getStats() ?? null,
+        quality: quality.level,
+        pixelRatio: this.pixelRatio,
         render: {
           calls: this.renderer.info.render.calls,
           triangles: this.renderer.info.render.triangles,
@@ -329,6 +416,7 @@ export class DaNangApp {
     this.gameplay.dispose();
     this.landmarks?.dispose();
     this.world?.dispose();
+    this.post.dispose();
     this.renderer.dispose();
     this.renderer.domElement.remove();
     delete window.__DANANG__;

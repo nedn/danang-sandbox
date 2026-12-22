@@ -1,4 +1,7 @@
 import * as THREE from 'three';
+import { Assets } from '../render/Assets';
+import { facadeUniforms } from '../world/facadeMaterial';
+import { loft, merge, part, KIND } from '../render/models';
 
 const textureCache = new Map<string, THREE.CanvasTexture>();
 
@@ -77,70 +80,71 @@ export function getBridgeAsphaltTexture(lanes: 4 | 6 = 6): THREE.CanvasTexture {
   const hit = textureCache.get(key);
   if (hit) return hit;
 
-  const [canvas, ctx] = makeCanvas(512, 256);
-  // Realistic sunlit weathered slate-gray asphalt (not jet black!)
-  ctx.fillStyle = '#4f5661';
-  ctx.fillRect(0, 0, 512, 256);
-
-  for (let i = 0; i < 4200; i++) {
-    const x = Math.random() * 512;
-    const y = Math.random() * 256;
-    const s = 68 + Math.floor(Math.random() * 34);
-    ctx.fillStyle = `rgb(${s},${s + 3},${s + 8})`;
-    ctx.fillRect(x, y, 2, 2);
-  }
-
-  // Sidewalk edges (left/right light warm stone)
-  ctx.fillStyle = '#c2c8d0';
-  ctx.fillRect(0, 0, 44, 256);
-  ctx.fillRect(512 - 44, 0, 44, 256);
-
-  // Sidewalk curb lines
-  ctx.fillStyle = '#e5e9ee';
-  ctx.fillRect(44, 0, 5, 256);
-  ctx.fillRect(512 - 49, 0, 5, 256);
-
-  // Central median strip
-  const midW = lanes === 6 ? 68 : 24;
-  ctx.fillStyle = lanes === 6 ? '#d4b25c' : '#e5e9ee';
-  ctx.fillRect(256 - midW / 2, 0, midW, 256);
-  ctx.fillStyle = '#444b55';
-  if (lanes === 6) {
-    ctx.fillRect(256 - midW / 2 + 5, 0, midW - 10, 256);
-  }
-
-  // Outer white road edge lines
-  ctx.fillStyle = '#eef2f5';
-  ctx.fillRect(54, 0, 4, 256);
-  ctx.fillRect(512 - 58, 0, 4, 256);
-
-  // Dashed lane dividers per carriageway
-  ctx.fillStyle = '#f2f4f7';
-  const roadLeftStart = 58;
-  const roadLeftEnd = 256 - midW / 2 - 4;
-  const roadRightStart = 256 + midW / 2 + 4;
-  const roadRightEnd = 512 - 58;
-  const perSide = lanes === 6 ? 3 : 2;
-  for (let l = 1; l < perSide; l++) {
-    const lx = roadLeftStart + ((roadLeftEnd - roadLeftStart) * l) / perSide;
-    const rx = roadRightStart + ((roadRightEnd - roadRightStart) * l) / perSide;
-    for (let y = 16; y < 256; y += 64) {
-      ctx.fillRect(lx - 2, y, 4, 34);
-      ctx.fillRect(rx - 2, y, 4, 34);
+  // Drawn at 2048 px across the deck so lane paint stays ~1.5 cm sharp at rider height
+  const [canvas, ctx] = makeCanvas(2048, 1024);
+  const W = 2048, H = 1024;
+  ctx.fillStyle = '#54565a';
+  ctx.fillRect(0, 0, W, H);
+  const walk = W * 0.086;
+  const midW = lanes === 6 ? W * 0.133 : W * 0.02;
+  const inner0 = walk + 10, inner1 = W / 2 - midW / 2;
+  const per = lanes === 6 ? 3 : 2;
+  const lw = (inner1 - inner0) / per;
+  // Polished wheel tracks
+  for (const base of [inner0, W / 2 + midW / 2]) {
+    for (let l = 0; l < per; l++) {
+      for (const f of [0.27, 0.73]) {
+        const cx = base + lw * (l + f);
+        const g = ctx.createLinearGradient(cx - lw * 0.17, 0, cx + lw * 0.17, 0);
+        g.addColorStop(0, 'rgba(30,31,33,0)');
+        g.addColorStop(0.5, 'rgba(30,31,33,0.38)');
+        g.addColorStop(1, 'rgba(30,31,33,0)');
+        ctx.fillStyle = g;
+        ctx.fillRect(cx - lw * 0.17, 0, lw * 0.34, H);
+      }
     }
   }
-
-  // Subtle median double yellow line for 4-lane bridges
+  // Granite-tiled walkways
+  for (const x0 of [0, W - walk]) {
+    ctx.fillStyle = '#8f8c86';
+    ctx.fillRect(x0, 0, walk, H);
+    const t = walk / 5;
+    for (let r = 0; r < H / t; r++) for (let c = 0; c < 5; c++) {
+      const v = 128 + Math.random() * 26;
+      ctx.fillStyle = `rgb(${v + 4},${v},${v - 7})`;
+      ctx.fillRect(x0 + c * t + 1.5, r * t + 1.5, t - 3, t - 3);
+    }
+  }
+  ctx.fillStyle = '#a9a7a1';
+  ctx.fillRect(walk - 8, 0, 14, H);
+  ctx.fillRect(W - walk - 6, 0, 14, H);
+  ctx.fillStyle = '#6e6d69';
+  ctx.fillRect(W / 2 - midW / 2, 0, midW, H);
+  ctx.fillStyle = '#d2d0c8';
+  const line = Math.max(6, W * 0.0036);
+  ctx.fillRect(inner0 + 12, 0, line, H);
+  ctx.fillRect(W - inner0 - 12 - line, 0, line, H);
+  ctx.fillStyle = '#c0902e';
+  for (const x of [inner1 - 14, W - inner1 + 8]) ctx.fillRect(x, 0, line, H);
   if (lanes === 4) {
-    ctx.fillStyle = '#e7b52c';
-    ctx.fillRect(251, 0, 3, 256);
-    ctx.fillRect(258, 0, 3, 256);
+    ctx.fillRect(W / 2 - line * 1.6, 0, line, H);
+    ctx.fillRect(W / 2 + line * 0.6, 0, line, H);
+  }
+  ctx.fillStyle = '#d2d0c8';
+  for (let l = 1; l < per; l++) {
+    for (const x of [inner0 + lw * l, W - inner0 - lw * l]) for (const y of [90, 602]) ctx.fillRect(x - line / 2, y, line, 190);
+  }
+  // Worn paint and grime
+  for (let i = 0; i < 26000; i++) {
+    const v = 60 + Math.random() * 50;
+    ctx.fillStyle = `rgba(${v},${v},${v + 2},${0.05 + Math.random() * 0.2})`;
+    ctx.fillRect(Math.random() * W, Math.random() * H, 1 + Math.random() * 3, 1 + Math.random() * 7);
   }
 
   const tex = new THREE.CanvasTexture(canvas);
   tex.wrapS = THREE.ClampToEdgeWrapping;
   tex.wrapT = THREE.RepeatWrapping;
-  tex.anisotropy = 4;
+  tex.anisotropy = 8;
   tex.colorSpace = THREE.SRGBColorSpace;
   textureCache.set(key, tex);
   return tex;
@@ -303,11 +307,24 @@ export function buildBridgeDeck(opts: BridgeDeckOptions): {
   deckTex.needsUpdate = true;
   const topMat = new THREE.MeshStandardMaterial({
     map: deckTex,
-    roughness: 0.78,
-    metalness: 0.08,
+    normalMap: Assets.surfaces.asphalt.nor,
+    normalScale: new THREE.Vector2(0.7, 0.7),
+    roughness: 0.82,
+    metalness: 0,
     polygonOffset: true,
     polygonOffsetFactor: -1,
   });
+  // Photographic asphalt grain in world space on top of the painted lane layout
+  topMat.onBeforeCompile = (sh) => {
+    sh.uniforms.uNight = facadeUniforms.uNight;
+    sh.uniforms.tAs = { value: Assets.surfaces.asphalt.diff };
+    sh.vertexShader = sh.vertexShader.replace('#include <common>', '#include <common>\nvarying vec3 vWd;').replace('#include <fog_vertex>', '#include <fog_vertex>\nvWd = (modelMatrix * vec4(position, 1.0)).xyz;');
+    sh.fragmentShader = sh.fragmentShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 vWd; uniform sampler2D tAs; uniform float uNight;')
+      .replace('#include <emissivemap_fragment>', `{ float ed = min(vMapUv.x, 1.0 - vMapUv.x) * ${width.toFixed(1)}; float al = (fract(vMapUv.y) - 0.5) * 28.0; float r2 = al * al * 0.55 + (ed - 3.4) * (ed - 3.4); totalEmissiveRadiance += diffuseColor.rgb * vec3(1.0, 0.70, 0.40) * uNight * 0.75 / (1.0 + r2 * 0.030) / (1.0 + r2 * 0.012); }`)
+      .replace('#include <map_fragment>', '#include <map_fragment>\ndiffuseColor.rgb *= mix(vec3(1.0), texture2D(tAs, vWd.xz / 3.7).rgb * texture2D(tAs, vWd.zx / 19.0).rgb / 0.0037, 0.62);')
+      .replace('#include <normal_fragment_maps>', 'vec2 an = texture2D(normalMap, vWd.xz / 3.7).xy * 2.0 - 1.0; normal = normalize(normal + (viewMatrix * vec4(an.x, 0.0, -an.y, 0.0)).xyz * 0.6 * (1.0 - smoothstep(20.0, 150.0, length(vViewPosition))));');
+  };
   const topMesh = new THREE.Mesh(topGeo, topMat);
   topMesh.receiveShadow = true;
   topMesh.castShadow = false;
@@ -412,6 +429,34 @@ export function buildBridgeDeck(opts: BridgeDeckOptions): {
     posts.instanceMatrix.needsUpdate = true;
     group.add(posts);
   }
+
+  // --- Street lighting: tapered masts with a swept arm and flat LED head, one every 28 m per side ---
+  const lampGeo = merge([
+    part(new THREE.CylinderGeometry(0.075, 0.13, 8.6, 10).translate(0, 4.3, 0), 0x6d747b, 0.4, 0.8),
+    part(new THREE.CylinderGeometry(0.2, 0.24, 0.5, 10).translate(0, 0.25, 0), 0x565c62, 0.5, 0.7),
+    part(new THREE.TubeGeometry(new THREE.QuadraticBezierCurve3(new THREE.Vector3(0, 8.5, 0), new THREE.Vector3(0, 9.5, 0.3), new THREE.Vector3(0, 9.55, 2.3)), 12, 0.055, 8), 0x6d747b, 0.4, 0.8),
+    part(loft([{ c: [0, 9.56, 2.1], rx: 0.09, ry: 0.05 }, { c: [0, 9.57, 2.4], rx: 0.19, ry: 0.06, n: 4 }, { c: [0, 9.58, 3.1], rx: 0.17, ry: 0.045, n: 4 }, { c: [0, 9.58, 3.2], rx: 0.1, ry: 0.03 }], 'z', 12), 0x43494f, 0.4, 0.7),
+    part(new THREE.BoxGeometry(0.27, 0.02, 0.62).translate(0, 9.51, 2.76), 0xfff0d6, 0.3, 0, KIND.head),
+  ]);
+  const lampMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.42, metalness: 0.6 });
+  lampMat.onBeforeCompile = (sh) => {
+    sh.uniforms.uNight = facadeUniforms.uNight;
+    sh.vertexShader = sh.vertexShader.replace('#include <common>', '#include <common>\nattribute vec3 aP; varying float vK;').replace('#include <begin_vertex>', '#include <begin_vertex>\nvK = aP.z;');
+    sh.fragmentShader = sh.fragmentShader.replace('#include <common>', '#include <common>\nvarying float vK; uniform float uNight;').replace('#include <emissivemap_fragment>', 'totalEmissiveRadiance += vec3(1.0, 0.72, 0.42) * step(1.5, vK) * uNight * 14.0;');
+  };
+  const lampN = Math.floor(length / 28);
+  const lampPosts = new THREE.InstancedMesh(lampGeo, lampMat, lampN * 2);
+  const lampM = new THREE.Object3D();
+  for (let i = 0; i < lampN * 2; i++) {
+    const t = ((i >> 1) + 0.5) * 28 / length;
+    const s = i % 2 ? 1 : -1;
+    lampM.position.set(-halfL + t * length, heightAt(t), s * (halfW - 0.75));
+    lampM.rotation.set(0, s > 0 ? Math.PI : 0, 0);
+    lampM.updateMatrix();
+    lampPosts.setMatrixAt(i, lampM.matrix);
+  }
+  lampPosts.castShadow = true;
+  group.add(lampPosts);
 
   // --- River Piers & Pile Caps ---
   const pierMat = new THREE.MeshStandardMaterial({

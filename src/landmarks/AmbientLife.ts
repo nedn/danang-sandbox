@@ -1,6 +1,10 @@
 import * as THREE from 'three';
 import { latLonToWorld } from '../core/geo';
 import type { RoadsData, WorldQuery } from '../core/types';
+import { quality } from '../render/quality';
+import * as M from '../render/models';
+import { mergeStaticMeshes } from '../render/mergeStatic';
+import { decimate, LodInstances } from '../render/LodInstances';
 
 interface PathSample {
   points: [number, number][];
@@ -45,9 +49,13 @@ interface SeabirdAgent {
   scale: number;
 }
 
+const BIKE_COLORS = [0x7a0c0c, 0x101113, 0xb9bcc0, 0x14304f, 0xe4e4e0, 0x1d3a2e, 0x5c1016];
+const CAR_COLORS = [0xdedfdf, 0x0a0b0c, 0x8b9095, 0xe9e9e6, 0x3a0a0c, 0x12263d, 0x0e4a2a, 0xc8a413];
+const BIKE_AXLES = [M.SCOOTER_FORK, M.SCOOTER_REAR];
+
 /**
  * Ambient Da Nang City Life with minimal draw calls:
- *  - 78 AI Vietnamese Motorbikes & Cars cruising real OSM roads + bridges
+ *  - Dense Vietnamese motorbike & car traffic cruising real OSM roads + bridges
  *  - 16 Illuminated Han River Dragon Cruise Boats & Coastal Fishing Boats
  *  - 28 Soaring Coastal Seabirds over My Khe Beach & Son Tra
  */
@@ -60,20 +68,26 @@ export class AmbientLife {
   private readonly boats: BoatAgent[] = [];
   private readonly birds: SeabirdAgent[] = [];
 
-  // Instanced traffic meshes
-  private bikeBodies!: THREE.InstancedMesh;
-  private bikeRiders!: THREE.InstancedMesh;
-  private bikeHeadlights!: THREE.InstancedMesh;
-  private bikeTaillights!: THREE.InstancedMesh;
-  private bikeHeadMat!: THREE.MeshStandardMaterial;
-  private bikeTailMat!: THREE.MeshStandardMaterial;
-
-  private carBodies!: THREE.InstancedMesh;
-  private carCabins!: THREE.InstancedMesh;
-  private carHeadlights!: THREE.InstancedMesh;
-  private carTaillights!: THREE.InstancedMesh;
-  private carHeadMat!: THREE.MeshStandardMaterial;
-  private carTailMat!: THREE.MeshStandardMaterial;
+  // Each vehicle type is a single merged model, so traffic stays at a handful of draw calls
+  readonly trafficGroup = new THREE.Group();
+  private bikes!: LodInstances;
+  private bikeRiders!: LodInstances;
+  private bikeWheels!: LodInstances;
+  private cars!: LodInstances;
+  private carWheels!: LodInstances;
+  private readonly tints = new Map<string, THREE.Color>();
+  private readonly frustum = new THREE.Frustum();
+  private bikeU!: M.ModelUniforms;
+  private carU!: M.ModelUniforms;
+  private parkedBikes!: LodInstances;
+  private parkedCars!: LodInstances;
+  private walkers!: THREE.InstancedMesh;
+  private walkerU!: M.ModelUniforms;
+  private readonly spots: { x: number; z: number; yaw: number; car: boolean; tint: number }[] = [];
+  private readonly walkPaths: { ax: number; az: number; bx: number; bz: number; len: number; seed: number }[] = [];
+  private nearWalk: number[] = [];
+  private readonly viewer = new THREE.Vector3(1e9, 0, 0);
+  private readonly lastParked = new THREE.Vector3(1e9, 0, 0);
 
   // Instanced flapping seabirds (2 draw calls total!)
   private birdLeftWings!: THREE.InstancedMesh;
@@ -81,8 +95,8 @@ export class AmbientLife {
 
   private readonly dummy = new THREE.Object3D();
   private readonly dummy2 = new THREE.Object3D();
-  private readonly countMotorbikes = 52;
-  private readonly countCars = 26;
+  private readonly countMotorbikes = quality.level === 'low' ? 60 : 130;
+  private readonly countCars = quality.level === 'low' ? 28 : 64;
 
   constructor(world: WorldQuery, roadsData?: RoadsData) {
     this.world = world;
@@ -90,7 +104,9 @@ export class AmbientLife {
 
     this.extractRoadPaths(roadsData);
     this.buildTraffic();
+    this.buildStreetLife(roadsData);
     this.buildBoats();
+    for (const b of this.boats) mergeStaticMeshes(b.group, [b.group], () => undefined); // still at the origin here
     this.buildSeabirds();
   }
 
@@ -146,7 +162,7 @@ export class AmbientLife {
         })
         .filter((c) => c.len >= 220)
         .sort((a, b) => b.len - a.len)
-        .slice(0, 32);
+        .slice(0, 70);
 
       for (const c of candidates) {
         this.addPath(c.road.points, Math.max(8, c.road.width || 12));
@@ -185,49 +201,48 @@ export class AmbientLife {
   }
 
   private buildTraffic(): void {
-    // Vietnamese Motorbikes (Xe Máy)
-    const bikeColors = [0xd62828, 0xf77f00, 0x0077b6, 0x2a9d8f, 0xf4f1de, 0x264653, 0xe9c46a];
-    const bikeBodyGeo = new THREE.BoxGeometry(0.62, 0.72, 1.85);
-    const bikeRiderGeo = new THREE.CylinderGeometry(0.24, 0.3, 1.15, 6);
-    const bikeLightGeo = new THREE.BoxGeometry(0.28, 0.16, 0.12);
+    this.trafficGroup.name = 'Traffic';
+    this.group.add(this.trafficGroup);
+    const lod = (name: string, mat: THREE.Material, n: number, full: THREE.BufferGeometry, simple = full) =>
+      new LodInstances(this.trafficGroup, name, mat, [
+        { geo: decimate(full, 0.011), max: 28, shadow: true },
+        { geo: decimate(simple, 0.05), max: 85, shadow: true },
+        { geo: decimate(simple, 0.13), max: 700, shadow: false },
+      ], n);
+    const sc = M.scooter();
+    const bikeMat = M.createModelMaterial();
+    this.bikeU = bikeMat.uniforms;
+    const bikeGeo = M.merge([sc.body, sc.fork.clone().translate(...M.SCOOTER_FORK)]);
+    const bikeFull = M.merge([bikeGeo, sc.wheel.clone().translate(...M.SCOOTER_FORK), sc.wheel.clone().translate(...M.SCOOTER_REAR)]);
+    this.bikes = lod('Bikes', bikeMat.mat, this.countMotorbikes, bikeGeo, bikeFull);
+    this.bikeRiders = lod('Riders', M.createModelMaterial().mat, this.countMotorbikes, M.rider({ hat: 'helmet' }));
+    const wheelMat = M.createModelMaterial().mat;
+    this.bikeWheels = new LodInstances(this.trafficGroup, 'BikeWheels', wheelMat, [{ geo: decimate(sc.wheel, 0.008), max: 32, shadow: true }], 40);
 
-    this.bikeBodies = new THREE.InstancedMesh(
-      bikeBodyGeo,
-      new THREE.MeshStandardMaterial({ roughness: 0.4, metalness: 0.35 }),
-      this.countMotorbikes,
-    );
-    this.bikeRiders = new THREE.InstancedMesh(
-      bikeRiderGeo,
-      new THREE.MeshStandardMaterial({ roughness: 0.78 }),
-      this.countMotorbikes,
-    );
-    this.bikeHeadMat = new THREE.MeshStandardMaterial({ color: 0xfff8dc, emissive: 0xffe99a, emissiveIntensity: 0.25 });
-    this.bikeTailMat = new THREE.MeshStandardMaterial({ color: 0xff2233, emissive: 0xff1122, emissiveIntensity: 0.25 });
-    this.bikeHeadlights = new THREE.InstancedMesh(bikeLightGeo, this.bikeHeadMat, this.countMotorbikes);
-    this.bikeTaillights = new THREE.InstancedMesh(bikeLightGeo, this.bikeTailMat, this.countMotorbikes);
+    const carMat = M.createModelMaterial({ car: true });
+    this.carU = carMat.uniforms;
+    const carGeo = M.carBody();
+    const wheelGeo = M.wheel(0.335, 0.225, 10);
+    const carFull = M.merge([carGeo, ...M.CAR_WHEELS.map((w) => wheelGeo.clone().translate(...w))]);
+    this.cars = lod('Cars', carMat.mat, this.countCars, carGeo, carFull);
+    this.carWheels = new LodInstances(this.trafficGroup, 'CarWheels', wheelMat, [{ geo: decimate(wheelGeo, 0.008), max: 32, shadow: true }], 60);
 
-    // Cars / Da Nang Taxis
-    const carColors = [0xf2f4f7, 0x16a34a, 0xeab308, 0x1e293b, 0x2563eb, 0xdc2626, 0x94a3b8];
-    const carBodyGeo = new THREE.BoxGeometry(1.9, 0.86, 4.35);
-    const carCabinGeo = new THREE.BoxGeometry(1.62, 0.72, 2.35);
-    const carLightGeo = new THREE.BoxGeometry(1.5, 0.2, 0.14);
+    this.parkedBikes = lod('ParkedBikes', M.createModelMaterial().mat, quality.level === 'low' ? 24 : 70, bikeFull);
+    this.parkedCars = lod('ParkedCars', M.createModelMaterial({ car: true }).mat, quality.level === 'low' ? 6 : 18, carFull);
 
-    this.carBodies = new THREE.InstancedMesh(
-      carBodyGeo,
-      new THREE.MeshStandardMaterial({ roughness: 0.32, metalness: 0.5 }),
-      this.countCars,
-    );
-    this.carCabins = new THREE.InstancedMesh(
-      carCabinGeo,
-      new THREE.MeshStandardMaterial({ color: 0x1c2836, roughness: 0.18, metalness: 0.72 }),
-      this.countCars,
-    );
-    this.carHeadMat = new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: 0xfff2c2, emissiveIntensity: 0.25 });
-    this.carTailMat = new THREE.MeshStandardMaterial({ color: 0xff2233, emissive: 0xff1122, emissiveIntensity: 0.25 });
-    this.carHeadlights = new THREE.InstancedMesh(carLightGeo, this.carHeadMat, this.countCars);
-    this.carTaillights = new THREE.InstancedMesh(carLightGeo, this.carTailMat, this.countCars);
+    const wm = M.createModelMaterial({ walk: true });
+    this.walkerU = wm.uniforms;
+    const pc = new THREE.Color();
+    const nw = quality.level === 'low' ? 14 : 44;
+    this.walkers = new THREE.InstancedMesh(decimate(M.human({ hat: 'none', pants: 0x2a3140 }).crowd, 0.024), wm.mat, nw);
+    this.walkers.frustumCulled = false;
+    this.walkers.castShadow = this.walkers.receiveShadow = true;
+    this.walkers.name = 'Pedestrians';
+    this.trafficGroup.add(this.walkers);
+    const shirts = [0xd8d6cf, 0x31485f, 0x8c2f2a, 0x4d6b52, 0xb99a5b, 0x20242b, 0x7c93a8, 0xc9b7a6];
+    for (let i = 0; i < nw; i++) this.walkers.setColorAt(i, pc.setHex(shirts[i % shirts.length]));
+    this.walkers.count = 0;
 
-    const col = new THREE.Color();
     for (let i = 0; i < this.countMotorbikes; i++) {
       // Bias ~25% of bikes onto the first 4 iconic bridge paths so bridges look bustling!
       const pathIdx = i < 12 ? i % Math.min(4, this.paths.length) : i % this.paths.length;
@@ -244,10 +259,8 @@ export class AmbientLife {
         kind: 'motorbike',
         typeIdx: i,
       });
-      col.setHex(bikeColors[i % bikeColors.length]);
-      this.bikeBodies.setColorAt(i, col);
-      col.setHex([0x3b82f6, 0xef4444, 0xf59e0b, 0x10b981, 0xfef3c7, 0x6366f1][i % 6]);
-      this.bikeRiders.setColorAt(i, col);
+      this.tints.set(`b${i}`, new THREE.Color(BIKE_COLORS[i % BIKE_COLORS.length]));
+      this.tints.set(`r${i}`, new THREE.Color([0x2c4257, 0xd9d6cc, 0x6b2a26, 0x3e5a45, 0xb7a98d, 0x1f2329, 0x8aa0b0][i % 7]));
     }
 
     for (let i = 0; i < this.countCars; i++) {
@@ -264,33 +277,107 @@ export class AmbientLife {
         kind: 'car',
         typeIdx: i,
       });
-      col.setHex(carColors[i % carColors.length]);
-      this.carBodies.setColorAt(i, col);
+      this.tints.set(`c${i}`, new THREE.Color(CAR_COLORS[i % CAR_COLORS.length]));
     }
 
-    if (this.bikeBodies.instanceColor) this.bikeBodies.instanceColor.needsUpdate = true;
-    if (this.bikeRiders.instanceColor) this.bikeRiders.instanceColor.needsUpdate = true;
-    if (this.carBodies.instanceColor) this.carBodies.instanceColor.needsUpdate = true;
+  }
 
-    this.bikeBodies.frustumCulled = false;
-    this.bikeRiders.frustumCulled = false;
-    this.bikeHeadlights.frustumCulled = false;
-    this.bikeTaillights.frustumCulled = false;
-    this.carBodies.frustumCulled = false;
-    this.carCabins.frustumCulled = false;
-    this.carHeadlights.frustumCulled = false;
-    this.carTaillights.frustumCulled = false;
+  /** Kerbside parking and pavements to stroll, sampled from the real street network */
+  private buildStreetLife(roads?: RoadsData): void {
+    let n = 5;
+    const rnd = () => {
+      n = (Math.imul(n, 1664525) + 1013904223) >>> 0;
+      return n / 4294967296;
+    };
+    for (const r of roads?.roads ?? []) {
+      if (r.bridge || !['residential', 'tertiary', 'secondary', 'primary'].includes(r.cls)) continue;
+      const half = (r.width || 7) / 2;
+      for (let i = 1; i < r.points.length; i++) {
+        const [ax, az] = r.points[i - 1], [bx, bz] = r.points[i];
+        const L = Math.hypot(bx - ax, bz - az);
+        if (L < 14) continue;
+        const tx = (bx - ax) / L, tz = (bz - az) / L;
+        for (const sd of [-1, 1]) {
+          const nx = -tz * sd, nz = tx * sd;
+          const w = half + 1.0;
+          this.walkPaths.push({ ax: ax + nx * w + tx * 5, az: az + nz * w + tz * 5, bx: bx + nx * w - tx * 5, bz: bz + nz * w - tz * 5, len: L - 10, seed: rnd() });
+          for (let s = 8 + rnd() * 14; s < L - 8; s += 12 + rnd() * 34) {
+            if (rnd() < 0.2 && r.cls !== 'residential') {
+              const o = half - 1.15;
+              this.spots.push({ x: ax + tx * s + nx * o, z: az + tz * s + nz * o, yaw: Math.atan2(-tx * -sd, -tz * -sd), car: true, tint: rnd() });
+            } else {
+              // Rows of scooters nosed in toward shopfronts
+              const c = 2 + Math.floor(rnd() * 5);
+              for (let k = 0; k < c && s + k * 0.72 < L - 6; k++) {
+                const o = half + 1.25 + rnd() * 0.12;
+                this.spots.push({ x: ax + tx * (s + k * 0.72) + nx * o, z: az + tz * (s + k * 0.72) + nz * o, yaw: Math.atan2(-nx, -nz) + (rnd() - 0.5) * 0.25, car: false, tint: rnd() });
+              }
+            }
+          }
+        }
+      }
+    }
+  }
 
-    this.group.add(
-      this.bikeBodies,
-      this.bikeRiders,
-      this.bikeHeadlights,
-      this.bikeTaillights,
-      this.carBodies,
-      this.carCabins,
-      this.carHeadlights,
-      this.carTaillights,
-    );
+  setViewer(camera: THREE.PerspectiveCamera): void {
+    camera.updateMatrixWorld();
+    this.viewer.copy(camera.position);
+    this.frustum.setFromProjectionMatrix(this.dummy.matrix.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse));
+  }
+
+  private updateStreetLife(elapsed: number): void {
+    const v = this.viewer;
+    const reach = 120;
+    if (Math.hypot(v.x - this.lastParked.x, v.z - this.lastParked.z) > 10) {
+      this.lastParked.copy(v);
+      const near = this.spots
+        .filter((s) => Math.abs(s.x - v.x) < reach && Math.abs(s.z - v.z) < reach)
+        .sort((a, b) => Math.hypot(a.x - v.x, a.z - v.z) - Math.hypot(b.x - v.x, b.z - v.z));
+      const tint = new THREE.Color();
+      this.parkedBikes.begin();
+      this.parkedCars.begin();
+      for (const s of near) {
+        const y = this.world.getSurfaceHeight(s.x, s.z);
+        if (y < 0.4 || this.world.getRoofHeight(s.x, s.z) > 0) continue;
+        this.dummy.position.set(s.x, Math.max(0.2, y) + (s.car ? 0.32 : 0.16), s.z);
+        this.dummy.rotation.set(0, s.yaw, s.car ? 0 : 0.13);
+        this.dummy.scale.setScalar(1);
+        this.dummy.updateMatrix();
+        const pal = s.car ? CAR_COLORS : BIKE_COLORS;
+        (s.car ? this.parkedCars : this.parkedBikes).add(this.dummy.matrix, tint.setHex(pal[Math.floor(s.tint * pal.length)]), v, null);
+      }
+      this.parkedBikes.end();
+      this.parkedCars.end();
+      this.nearWalk = this.walkPaths
+        .map((p, i) => ({ i, d: Math.hypot((p.ax + p.bx) / 2 - v.x, (p.az + p.bz) / 2 - v.z), len: p.len }))
+        .filter((p) => p.d < reach && p.len > 12)
+        .sort((a, b) => a.d - b.d)
+        .slice(0, this.walkers.instanceMatrix.count)
+        .map((p) => p.i);
+    }
+    let k = 0;
+    const cap = this.walkers.instanceMatrix.count;
+    const per = this.nearWalk.length ? Math.max(1, Math.floor(cap / this.nearWalk.length)) : 0;
+    for (const i of this.nearWalk) {
+      const p = this.walkPaths[i];
+      for (let q = 0; q < Math.min(per, 4) && k < cap; q++) {
+        const dir = (Math.floor(p.seed * 97) + q) % 2 ? 1 : -1;
+        const u = (((p.seed * 7.3 + q * 0.37) * p.len + elapsed * 1.32 * dir) % p.len + p.len) % p.len;
+        const x = p.ax + ((p.bx - p.ax) * u) / p.len, z = p.az + ((p.bz - p.az) * u) / p.len;
+        const y = this.world.getSurfaceHeight(x, z);
+        const dx = ((p.bx - p.ax) / p.len) * dir, dz = ((p.bz - p.az) / p.len) * dir;
+        this.dummy.position.set(x, Math.max(0.2, y) + 0.16, z);
+        this.dummy.rotation.set(0, Math.atan2(-dx, -dz), 0);
+        // Shrink in/out at path ends and where walls intrude
+        const vis = this.world.getRoofHeight(x, z) > 0 || y < 0.4 ? 0 : Math.min(1, u * 1.5, (p.len - u) * 1.5);
+        this.dummy.scale.setScalar(Math.max(0.0001, vis * (0.93 + ((p.seed * 31 + q * 0.3) % 1) * 0.12)));
+        this.dummy.updateMatrix();
+        this.walkers.setMatrixAt(k++, this.dummy.matrix);
+      }
+    }
+    this.walkers.count = k;
+    this.walkers.instanceMatrix.needsUpdate = true;
+    this.walkerU.uTime.value = elapsed;
   }
 
   private buildBoats(): void {
@@ -526,14 +613,15 @@ export class AmbientLife {
 
   update(dt: number, elapsed: number, nightFactor: number): void {
     // 1) Headlights/taillights ramp up dramatically at dusk/night
-    const hlIntensity = 0.15 + nightFactor * 2.8;
-    const tlIntensity = 0.2 + nightFactor * 2.4;
-    this.bikeHeadMat.emissiveIntensity = hlIntensity;
-    this.bikeTailMat.emissiveIntensity = tlIntensity;
-    this.carHeadMat.emissiveIntensity = hlIntensity;
-    this.carTailMat.emissiveIntensity = tlIntensity;
+    this.bikeU.uHead.value = 0.8 + nightFactor * 16;
+    this.bikeU.uTail.value = 0.3 + nightFactor * 4;
+    this.carU.uHead.value = 0.3 + nightFactor * 14;
+    this.carU.uTail.value = 0.25 + nightFactor * 4;
+    this.updateStreetLife(elapsed);
 
     // 2) Update traffic cruising along real OSM roads + bridges
+    const sets = [this.bikes, this.bikeRiders, this.bikeWheels, this.cars, this.carWheels];
+    sets.forEach((x) => x.begin());
     for (const a of this.traffic) {
       const path = this.paths[a.pathIdx];
       a.dist += a.dir * a.speed * dt;
@@ -553,57 +641,29 @@ export class AmbientLife {
       const rz = fx;
       const wx = s.x + rx * a.laneOffset;
       const wz = s.z + rz * a.laneOffset;
-      const wy = Math.max(0.3, this.world.getSurfaceHeight(wx, wz));
-      const yaw = Math.atan2(fx, fz);
+      const wy = Math.max(0.3, this.world.getSurfaceHeight(wx, wz)) + (path.width > 19 && a.pathIdx < 5 ? 0.02 : 0.34);
+      const yaw = Math.atan2(-fx, -fz);
+      const spin = -a.dist * a.dir;
 
-      if (a.kind === 'motorbike') {
-        const i = a.typeIdx;
-        this.dummy.position.set(wx, wy + 0.42, wz);
-        this.dummy.rotation.set(0, yaw, 0);
-        this.dummy.scale.set(1, 1, 1);
-        this.dummy.updateMatrix();
-        this.bikeBodies.setMatrixAt(i, this.dummy.matrix);
-
-        this.dummy.position.set(wx - fx * 0.15, wy + 1.15, wz - fz * 0.15);
-        this.dummy.updateMatrix();
-        this.bikeRiders.setMatrixAt(i, this.dummy.matrix);
-
-        this.dummy.position.set(wx + fx * 0.92, wy + 0.62, wz + fz * 0.92);
-        this.dummy.updateMatrix();
-        this.bikeHeadlights.setMatrixAt(i, this.dummy.matrix);
-
-        this.dummy.position.set(wx - fx * 0.94, wy + 0.56, wz - fz * 0.94);
-        this.dummy.updateMatrix();
-        this.bikeTaillights.setMatrixAt(i, this.dummy.matrix);
-      } else {
-        const i = a.typeIdx;
-        this.dummy.position.set(wx, wy + 0.56, wz);
-        this.dummy.rotation.set(0, yaw, 0);
-        this.dummy.scale.set(1, 1, 1);
-        this.dummy.updateMatrix();
-        this.carBodies.setMatrixAt(i, this.dummy.matrix);
-
-        this.dummy.position.set(wx - fx * 0.2, wy + 1.28, wz - fz * 0.2);
-        this.dummy.updateMatrix();
-        this.carCabins.setMatrixAt(i, this.dummy.matrix);
-
-        this.dummy.position.set(wx + fx * 2.18, wy + 0.55, wz + fz * 2.18);
-        this.dummy.updateMatrix();
-        this.carHeadlights.setMatrixAt(i, this.dummy.matrix);
-
-        this.dummy.position.set(wx - fx * 2.18, wy + 0.58, wz - fz * 2.18);
-        this.dummy.updateMatrix();
-        this.carTaillights.setMatrixAt(i, this.dummy.matrix);
+      const i = a.typeIdx;
+      const d = this.dummy;
+      d.position.set(wx, wy, wz);
+      d.rotation.set(0, yaw, 0);
+      d.scale.set(1, 1, 1);
+      d.updateMatrix();
+      const isBike = a.kind === 'motorbike';
+      const lvl = (isBike ? this.bikes : this.cars).add(d.matrix, this.tints.get(`${isBike ? 'b' : 'c'}${i}`)!, this.viewer, this.frustum);
+      if (isBike) this.bikeRiders.add(d.matrix, this.tints.get(`r${i}`)!, this.viewer, this.frustum);
+      if (lvl !== 0) continue; // distant levels carry their wheels in the body mesh
+      for (const w of isBike ? BIKE_AXLES : M.CAR_WHEELS) {
+        this.dummy2.position.set(w[0], w[1], w[2]);
+        this.dummy2.rotation.set(spin / w[1], 0, 0);
+        this.dummy2.scale.set(1, 1, 1);
+        this.dummy2.updateMatrix();
+        (isBike ? this.bikeWheels : this.carWheels).add(this.dummy2.matrix.premultiply(d.matrix), null, this.viewer, null);
       }
     }
-    this.bikeBodies.instanceMatrix.needsUpdate = true;
-    this.bikeRiders.instanceMatrix.needsUpdate = true;
-    this.bikeHeadlights.instanceMatrix.needsUpdate = true;
-    this.bikeTaillights.instanceMatrix.needsUpdate = true;
-    this.carBodies.instanceMatrix.needsUpdate = true;
-    this.carCabins.instanceMatrix.needsUpdate = true;
-    this.carHeadlights.instanceMatrix.needsUpdate = true;
-    this.carTaillights.instanceMatrix.needsUpdate = true;
+    sets.forEach((x) => x.end());
 
     // 3) Update illuminated Han River cruise boats & fishing boats
     for (const b of this.boats) {

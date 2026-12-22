@@ -151,6 +151,8 @@ export interface WorldQuery {
   /** Returns max(terrainHeight, bridgeDeckHeight) for walking/driving on bridges */
   getSurfaceHeight(x: number, z: number): number;
   isWater(x: number, z: number): boolean;
+  /** Building roof elevation at a point, or -Infinity outside any footprint */
+  getRoofHeight(x: number, z: number): number;
   getNearestRoadName(x: number, z: number): string;
   registerBridgeDeck(span: BridgeDeckSpan): void;
   getTimeOfDay(): number;

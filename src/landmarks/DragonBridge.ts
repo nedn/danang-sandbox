@@ -55,7 +55,6 @@ export class DragonBridge {
   private readonly eyeMat: THREE.MeshStandardMaterial;
   private readonly accentLedMats: THREE.MeshStandardMaterial[] = [];
   private readonly railingGlowMeshes: THREE.Mesh[];
-  private readonly lampBulbs: THREE.MeshStandardMaterial;
 
   // Fire & Water Show state
   private readonly mouthLocalPos = new THREE.Vector3(312, 24.5, 0);
@@ -151,12 +150,6 @@ export class DragonBridge {
       emissiveIntensity: 1.5,
       roughness: 0.15,
     });
-    this.lampBulbs = new THREE.MeshStandardMaterial({
-      color: 0xfff3d0,
-      emissive: 0xffcc66,
-      emissiveIntensity: 0.15,
-      roughness: 0.2,
-    });
 
     // --- 5 Iconic Sinusoidal Golden Steel Dragon Arches ---
     this.buildDragonBodyAndTail(deckHeightAtX);
@@ -165,7 +158,6 @@ export class DragonBridge {
     this.buildDragonHead(deckHeightAtX(282));
 
     // --- Stylized Deck Lamp Posts along both outer edges ---
-    this.buildLampPosts(deckHeightAtX);
 
     // --- Dynamic Mouth Light for Fire & Water Show (softened falloff so river reflection glows naturally) ---
     this.mouthLight = new THREE.PointLight(0xff7a1a, 0, 165, 1.85);
@@ -191,6 +183,7 @@ export class DragonBridge {
       blending: THREE.AdditiveBlending,
       sizeAttenuation: true,
     });
+    fireMat.color.setScalar(5); // HDR: flames must out-shine the street lighting
     this.firePoints = new THREE.Points(this.fireGeo, fireMat);
     this.firePoints.frustumCulled = false;
     this.group.add(this.firePoints);
@@ -211,6 +204,7 @@ export class DragonBridge {
       blending: THREE.AdditiveBlending,
       sizeAttenuation: true,
     });
+    waterMat.color.setScalar(1.6);
     this.waterPoints = new THREE.Points(this.waterGeo, waterMat);
     this.waterPoints.frustumCulled = false;
     this.group.add(this.waterPoints);
@@ -524,37 +518,6 @@ export class DragonBridge {
     this.group.add(head);
   }
 
-  private buildLampPosts(deckHeightAtX: (x: number) => number): void {
-    const postMat = new THREE.MeshStandardMaterial({ color: 0x3b444e, metalness: 0.65, roughness: 0.38 });
-    const countPerSide = 22;
-    const poleGeo = new THREE.CylinderGeometry(0.14, 0.22, 6.8, 6);
-    const bulbGeo = new THREE.SphereGeometry(0.45, 7, 6);
-    const poles = new THREE.InstancedMesh(poleGeo, postMat, countPerSide * 2);
-    const bulbs = new THREE.InstancedMesh(bulbGeo, this.lampBulbs, countPerSide * 2);
-
-    const dummy = new THREE.Object3D();
-    let idx = 0;
-    for (const side of [-1, 1]) {
-      for (let i = 0; i < countPerSide; i++) {
-        const x = -BRIDGE_LENGTH * 0.46 + (i / (countPerSide - 1)) * BRIDGE_LENGTH * 0.92;
-        const y = deckHeightAtX(x);
-        const z = side * (BRIDGE_WIDTH / 2 - 0.85);
-        dummy.position.set(x, y + 3.4, z);
-        dummy.rotation.set(0, 0, 0);
-        dummy.scale.set(1, 1, 1);
-        dummy.updateMatrix();
-        poles.setMatrixAt(idx, dummy.matrix);
-
-        dummy.position.set(x, y + 7.0, z - side * 0.6);
-        dummy.updateMatrix();
-        bulbs.setMatrixAt(idx, dummy.matrix);
-        idx++;
-      }
-    }
-    poles.instanceMatrix.needsUpdate = true;
-    bulbs.instanceMatrix.needsUpdate = true;
-    this.group.add(poles, bulbs);
-  }
 
   triggerDragonShow(): void {
     this.showActive = true;
@@ -568,12 +531,11 @@ export class DragonBridge {
     sampleColorPalette(LED_PALETTE, cyclePhase + 0.14, this.tmpColor2);
 
     // Subtle shimmer during daytime, vivid glow at dusk/night
-    const ledIntensity = 0.12 + nightFactor * 2.1;
+    const ledIntensity = nightFactor * 0.8;
     this.goldMat.emissive.copy(this.tmpColor);
-    this.goldMat.emissiveIntensity = 0.04 + nightFactor * 0.62;
+    this.goldMat.emissiveIntensity = nightFactor * 0.05;
     this.trimGoldMat.emissive.copy(this.tmpColor);
-    this.trimGoldMat.emissiveIntensity = 0.08 + nightFactor * 0.85;
-    this.lampBulbs.emissiveIntensity = 0.08 + nightFactor * 2.4;
+    this.trimGoldMat.emissiveIntensity = nightFactor * 0.2;
 
     for (let i = 0; i < this.accentLedMats.length; i++) {
       const m = this.accentLedMats[i];
@@ -590,7 +552,7 @@ export class DragonBridge {
     for (const mesh of this.railingGlowMeshes) {
       const mat = mesh.material as THREE.MeshStandardMaterial;
       mat.emissive.copy(this.tmpColor2);
-      mat.emissiveIntensity = nightFactor * 1.9;
+      mat.emissiveIntensity = nightFactor * 0.9;
     }
 
     // 2) Auto-trigger Dragon Show periodically at night

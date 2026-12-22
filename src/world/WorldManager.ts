@@ -1,6 +1,5 @@
 import * as THREE from 'three';
 import type { BridgeDeckSpan, WorldDataBundle, WorldQuery } from '../core/types';
-import { createProceduralTextureBank, type ProceduralTextureBank } from './ProceduralTextures';
 import { SkySystem } from './SkySystem';
 import { TerrainSystem } from './TerrainSystem';
 import { WaterSystem } from './WaterSystem';
@@ -12,6 +11,7 @@ export interface WorldStats {
   terrainWidth: number;
   terrainHeight: number;
   buildings: number;
+  infillBuildings: number;
   roads: number;
   streetLamps: number;
   palms: number;
@@ -32,21 +32,20 @@ export class WorldManager implements WorldQuery {
   readonly foliage: FoliageSystem;
   readonly data: WorldDataBundle;
 
-  private readonly textures: ProceduralTextureBank;
+  private elapsed = 0;
+  private readonly viewDir = new THREE.Vector3();
   private readonly bridgeDecks: BridgeDeckSpan[] = [];
   private timeSpeed = 0; // hours per real second (0 = manual/preset lighting)
   private dragonShowHandler?: () => void;
 
   constructor(scene: THREE.Scene, data: WorldDataBundle) {
     this.data = data;
-    this.textures = createProceduralTextureBank();
-
     this.sky = new SkySystem(scene);
     this.terrain = new TerrainSystem(scene, data.terrainMeta, data.terrainHeights, data.water, data.landuse);
-    this.water = new WaterSystem(scene, this.terrain, data.water, this.sky.state);
-    this.roads = new RoadSystem(scene, data.roads, this.terrain, this.textures);
-    this.buildings = new BuildingSystem(scene, data.buildings, this.terrain, this.textures);
-    this.foliage = new FoliageSystem(scene, this.terrain, this.water, this.roads, data.landuse, data.roads);
+    this.water = new WaterSystem(scene, this.terrain, data.water, this.sky);
+    this.roads = new RoadSystem(scene, data.roads, this.terrain);
+    this.buildings = new BuildingSystem(scene, data.buildings, this.terrain, data.landuse, data.roads);
+    this.foliage = new FoliageSystem(scene, this.terrain, this.water, this.roads, data.landuse, this.buildings, data.roads);
 
     // Sync initial emissive intensities to default opening time
     const nf = this.sky.getNightFactor();
@@ -133,15 +132,22 @@ export class WorldManager implements WorldQuery {
     this.dragonShowHandler?.();
   }
 
-  update(dt: number, cameraPos: THREE.Vector3): void {
+  /** Building roof elevation at a point, or -Infinity outside any footprint */
+  getRoofHeight(x: number, z: number): number {
+    return this.buildings.getRoofHeight(x, z);
+  }
+
+  update(dt: number, camera: THREE.PerspectiveCamera): void {
     const clampedDt = Math.min(0.1, Math.max(0, dt));
     if (this.timeSpeed !== 0) {
       this.sky.setTimeOfDay(this.sky.getTimeOfDay() + this.timeSpeed * clampedDt);
     }
 
-    this.sky.update(clampedDt, cameraPos);
+    this.elapsed += clampedDt;
+    this.sky.update(clampedDt, camera.position, camera.getWorldDirection(this.viewDir));
+    this.foliage.update(this.elapsed, camera.position);
     const nf = this.sky.getNightFactor();
-    this.water.update(clampedDt, this.sky.state, this.sky.fog.density);
+    this.water.update(clampedDt, this.sky);
     this.roads.update(nf);
     this.buildings.update(nf);
   }
@@ -154,6 +160,7 @@ export class WorldManager implements WorldQuery {
       terrainWidth: this.data.terrainMeta.width,
       terrainHeight: this.data.terrainMeta.height,
       buildings: bStats.buildings,
+      infillBuildings: bStats.infill,
       roads: rStats.roads,
       streetLamps: rStats.lamps,
       palms: fStats.palms,
@@ -173,6 +180,5 @@ export class WorldManager implements WorldQuery {
     this.roads.dispose();
     this.buildings.dispose();
     this.foliage.dispose();
-    this.textures.dispose();
   }
 }

@@ -170,6 +170,21 @@ export class PlayerController {
     }
   }
 
+  /** Nudges a spawn point to the nearest spot with open ground around it */
+  private clearOfBuildings(x: number, z: number): [number, number] {
+    const open = (px: number, pz: number, r: number) => {
+      for (let a = 0; a < 8; a++) if (this.world.getRoofHeight(px + Math.cos(a * 0.785) * r, pz + Math.sin(a * 0.785) * r) > 0) return false;
+      return this.world.getRoofHeight(px, pz) <= 0;
+    };
+    for (let r = 0; r <= 60; r += 3) {
+      for (let a = 0; a < (r ? 16 : 1); a++) {
+        const px = x + Math.cos(a * 0.3927) * r, pz = z + Math.sin(a * 0.3927) * r;
+        if (open(px, pz, 4.5) && (r === 0 || !this.world.isWater(px, pz))) return [px, pz];
+      }
+    }
+    return [x, z];
+  }
+
   public teleportTo(landmark: LandmarkPreset, modeOverride?: TravelMode): void {
     let [x, z] = latLonToWorld(landmark.spawnLat, landmark.spawnLon);
     this.heading = landmark.heading;
@@ -189,6 +204,7 @@ export class PlayerController {
     this.vel.set(0, 0, 0);
 
     const targetMode = modeOverride ?? landmark.defaultMode;
+    if (targetMode !== 'plane' && targetMode !== 'boat') [x, z] = this.clearOfBuildings(x, z);
     this.pos.x = x;
     this.pos.z = z;
 

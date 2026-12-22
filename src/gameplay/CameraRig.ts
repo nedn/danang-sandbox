@@ -95,6 +95,7 @@ export class CameraRig {
       targetPos.y + preset.heightOffset + Math.sin(this.pitch) * dist,
       targetPos.z + Math.cos(this.yaw) * Math.cos(this.pitch) * dist
     );
+    this.pullInsideStreet(targetPos, preset.lookHeight, this.currentPos);
     this.currentLook.set(targetPos.x, targetPos.y + preset.lookHeight, targetPos.z);
     this.camera.position.copy(this.currentPos);
     this.camera.lookAt(this.currentLook);
@@ -176,6 +177,8 @@ export class CameraRig {
       desiredPos.y = surfaceUnderCam + 1.8;
     }
 
+    this.pullInsideStreet(targetPos, preset.lookHeight, desiredPos);
+
     const desiredLook = new THREE.Vector3(
       targetPos.x + Math.sin(heading) * lookAhead,
       targetPos.y + preset.lookHeight,
@@ -189,6 +192,22 @@ export class CameraRig {
 
     this.camera.position.copy(this.currentPos);
     this.camera.lookAt(this.currentLook);
+  }
+
+  /** Slides the camera toward the player until no building stands between them */
+  private pullInsideStreet(target: THREE.Vector3, lookHeight: number, pos: THREE.Vector3): void {
+    const ox = target.x, oy = target.y + lookHeight, oz = target.z;
+    if (this.world.getRoofHeight(ox, oz) > oy) return; // player is inside a footprint: nothing sensible to do
+    const steps = 14;
+    for (let i = 2; i <= steps; i++) {
+      const t = i / steps;
+      const x = ox + (pos.x - ox) * t, y = oy + (pos.y - oy) * t, z = oz + (pos.z - oz) * t;
+      if (this.world.getRoofHeight(x, z) > y - 0.4) {
+        const k = Math.max(0.16, (i - 1.6) / steps);
+        pos.set(ox + (pos.x - ox) * k, oy + (pos.y - oy) * k + 0.25, oz + (pos.z - oz) * k);
+        return;
+      }
+    }
   }
 
   private readonly handlePointerDown = (e: PointerEvent): void => {

@@ -5,6 +5,7 @@ import { AmbientLife } from './AmbientLife';
 import { CityLandmarks } from './CityLandmarks';
 import { DragonBridge } from './DragonBridge';
 import { HanRiverBridges } from './HanRiverBridges';
+import { mergeStaticMeshes } from '../render/mergeStatic';
 
 export interface LandmarksStats {
   landmarks: number;
@@ -43,6 +44,9 @@ export class LandmarksManager {
       this.ambientLife.group,
     );
 
+    const fixed = [this.dragonBridge, this.hanRiverBridges, this.cityLandmarks, this.airportAndBeach];
+    mergeStaticMeshes(this.group, fixed.map((f) => f.group), (i) => fixed.forEach((f) => f.update(0.02, i * 1.37, (i % 5) / 4)));
+
     scene.add(this.group);
 
     // Wire on-demand Dragon Bridge fire & water show directly onto WorldQuery
@@ -54,7 +58,8 @@ export class LandmarksManager {
     this.dragonBridge.triggerDragonShow();
   }
 
-  update(dt: number, elapsed: number, nightFactor: number): void {
+  update(dt: number, elapsed: number, nightFactor: number, camera: THREE.PerspectiveCamera): void {
+    this.ambientLife.setViewer(camera);
     const safeDt = Math.min(dt, 0.05);
     this.dragonBridge.update(safeDt, elapsed, nightFactor);
     this.hanRiverBridges.update(safeDt, elapsed, nightFactor);
