@@ -10,6 +10,8 @@ import { BeachScene } from './BeachScene';
  */
 export class AirportAndBeach {
   readonly group = new THREE.Group();
+  /** Nothing below these ever moves (bobbing floats only rewrite their instance buffers) */
+  readonly still: THREE.Object3D[];
   private readonly terminal: AirportTerminal;
   private readonly airfield: Airfield;
   private readonly beach: BeachScene;
@@ -19,6 +21,7 @@ export class AirportAndBeach {
     this.terminal = new AirportTerminal(world);
     this.airfield = new Airfield(world, roadsData);
     this.beach = new BeachScene(world, roadsData);
+    this.still = [this.terminal.group, this.beach.group];
     this.group.add(this.terminal.group, this.airfield.group, this.beach.group);
   }
 

@@ -86,7 +86,7 @@ export function mergeChunks(group: THREE.Group): number {
       const a = g.attributes[k];
       return `${k}:${a.itemSize}:${a.normalized}:${a.array.constructor.name}`;
     });
-    const key = [m.material.uuid, m.castShadow, m.receiveShadow, m.renderOrder, ...layout].join('|');
+    const key = [m.material.uuid, m.castShadow, m.receiveShadow, m.renderOrder, Boolean(m.userData.noMirror), ...layout].join('|');
     const l = sets.get(key);
     if (l) l.push(m);
     else sets.set(key, [m]);
@@ -101,6 +101,7 @@ export function mergeChunks(group: THREE.Group): number {
     mesh.receiveShadow = list[0].receiveShadow;
     mesh.renderOrder = list[0].renderOrder;
     mesh.name = list[0].name;
+    Object.assign(mesh.userData, list[0].userData);
     mesh.matrixAutoUpdate = false;
     group.add(mesh);
     for (const m of list) {

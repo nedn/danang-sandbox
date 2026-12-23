@@ -296,6 +296,7 @@ export class WaterSystem {
     if (h <= -0.15) return true;
     // Far outside DEM east/north is East Sea
     if (x > this.meta.maxX || z < this.meta.minZ) return true;
+    if (h > 1.8) return false;
 
     for (const bp of this.waterPolys) {
       if (x < bp.x0 || x > bp.x1 || z < bp.z0 || z > bp.z1) continue;
@@ -309,9 +310,7 @@ export class WaterSystem {
           }
         }
       }
-      if (!inHole && h <= 1.8) {
-        return true;
-      }
+      if (!inHole) return true;
     }
     return false;
   }

@@ -8,6 +8,7 @@ import { BuildingSystem } from './BuildingSystem';
 import { Collision, DECK_CLEARANCE } from './Collision';
 import { FoliageSystem } from './FoliageSystem';
 import { mergeChunks } from '../render/mergeStatic';
+import { SceneCuller } from '../render/SceneCuller';
 
 export interface WorldStats {
   terrainWidth: number;
@@ -57,6 +58,7 @@ export class WorldManager implements WorldQuery {
     this.terrain.setBuiltUp(this.collision.footprints());
     mergeChunks(this.roads.group);
     mergeChunks(this.buildings.group);
+    for (const g of [this.terrain.mesh, this.roads.group, this.buildings.group, this.foliage.group]) SceneCuller.freeze(g);
 
     // Sync initial emissive intensities to default opening time
     const nf = this.sky.getNightFactor();

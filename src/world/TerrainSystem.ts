@@ -17,6 +17,22 @@ export function pointInRing(x: number, z: number, ring: [number, number][]): boo
   return inside;
 }
 
+/** Where a ring crosses the line at z; `oddRight` on the result equals pointInRing for every x of that row */
+function crossings(z: number, ring: [number, number][]): number[] {
+  const out: number[] = [];
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const [xi, zi] = ring[i], [xj, zj] = ring[j];
+    if (zi > z !== zj > z) out.push(((xj - xi) * (z - zi)) / (zj - zi + 1e-12) + xi);
+  }
+  return out;
+}
+
+function oddRight(x: number, xs: number[]): boolean {
+  let odd = false;
+  for (let i = 0; i < xs.length; i++) if (x < xs[i]) odd = !odd;
+  return odd;
+}
+
 /** Stretch of the Han lined with quay walls rather than beach */
 const inQuayZone = (x: number, z: number) => x > -760 && x < 1150 && z > -3300 && z < 2700;
 
@@ -144,24 +160,17 @@ export class TerrainSystem {
 
     for (let r = 0; r < height; r++) {
       const z = minZ + (r / (height - 1)) * (maxZ - minZ);
+      const row = boxes.filter((b) => z >= b.z0 && z <= b.z1).map((b) => ({ x0: b.x0, x1: b.x1, outer: crossings(z, b.poly.outer), holes: (b.poly.holes ?? []).map((h) => crossings(z, h)) }));
+      if (!row.length) continue;
       for (let c = 0; c < width; c++) {
         const idx = r * width + c;
         const h = this.heights[idx];
         // Only touch low pixels near sea level to never carve high banks/bridges erroneously
         if (h <= -0.8 || h > 4.2) continue;
         const x = minX + (c / (width - 1)) * (maxX - minX);
-        for (const b of boxes) {
-          if (x < b.x0 || x > b.x1 || z < b.z0 || z > b.z1) continue;
-          if (!pointInRing(x, z, b.poly.outer)) continue;
-          let inHole = false;
-          if (b.poly.holes) {
-            for (const hole of b.poly.holes) {
-              if (pointInRing(x, z, hole)) {
-                inHole = true;
-                break;
-              }
-            }
-          }
+        for (const b of row) {
+          if (x < b.x0 || x > b.x1 || !oddRight(x, b.outer)) continue;
+          const inHole = b.holes.some((l) => oddRight(x, l));
           if (!inHole) {
             this.heights[idx] = Math.min(h, -1.2);
             if (inQuayZone(x, z)) this.quayBed.push(idx);
@@ -375,8 +384,7 @@ export class TerrainSystem {
           vec3 gNrm; float gRough;
           ${NOISE_GLSL}
           // Two rotated scales of each photo texture hide tiling from street level up to the air
-          vec3 tex2(sampler2D t, vec2 p, float far) { vec3 a = texture2D(t, p).rgb; vec3 b = texture2D(t, mat2(0.8, -0.6, 0.6, 0.8) * p * 0.137 + 0.31).rgb; return mix(a, b, 0.35 + 0.45 * far); }
-          // Same with explicit gradients, safe inside the per-surface branches below
+          // (explicit gradients, safe inside the per-surface branches below)
           vec3 tex2g(sampler2D t, vec2 p, float far, vec2 gx, vec2 gy) { const mat2 R = mat2(0.8, -0.6, 0.6, 0.8); vec3 a = textureGrad(t, p, gx, gy).rgb; vec3 b = textureGrad(t, R * p * 0.137 + 0.31, R * gx * 0.137, R * gy * 0.137).rgb; return mix(a, b, 0.35 + 0.45 * far); }`
         )
         .replace(
@@ -387,9 +395,6 @@ export class TerrainSystem {
           vec3 sp = texture2D(tSplat, (p + wob * 16.0 - uBox.xy) * uBox.zw).rgb;
           float macro = dnFbm(p * 0.011), meso = dnFbm(p * 0.09 + 9.0);
           float slope = 1.0 - normalize(vWN).y;
-          vec3 gr = tex2(tGrass, p / 3.2, far); float gl0 = dot(gr, vec3(0.33));
-          vec3 grass = mix(vec3(0.105, 0.150, 0.045), vec3(0.175, 0.190, 0.072), macro) * (0.35 + gl0 * 2.3) * mix(0.78, 1.15, meso);
-          vec3 forest = mix(vec3(0.040, 0.072, 0.018), vec3(0.085, 0.118, 0.034), meso) * (0.55 + gl0 * 1.6);
           vec2 suv = (p - uBox.xy) * uBox.zw; vec4 st = texture2D(tStreet, suv);
           float kerbD = st.g * 51.0, prom = st.b;
           sp.r *= 1.0 - smoothstep(0.1, 0.5, prom);
@@ -397,7 +402,10 @@ export class TerrainSystem {
           float rk = smoothstep(0.24, 0.42, slope + (meso - 0.5) * 0.18) * (1.0 - w.r);
           vec2 gx = dFdx(p), gy = dFdy(p), rp = vec2(p.x + p.y, vW.y * 1.4) / 9.0, rgx = dFdx(rp), rgy = dFdy(rp);
           float aa = max(fwidth(p.x), fwidth(p.y));
-          // Each surface is only evaluated where it shows
+          // Each surface is only evaluated where it shows; distant closed jungle paints over the grass entirely
+          float gl0 = 0.217; if (w.b * (1.0 - rk) < 0.996 || camD < 160.0) gl0 = dot(tex2g(tGrass, p / 3.2, far, gx / 3.2, gy / 3.2), vec3(0.33));
+          vec3 grass = mix(vec3(0.105, 0.150, 0.045), vec3(0.175, 0.190, 0.072), macro) * (0.35 + gl0 * 2.3) * mix(0.78, 1.15, meso);
+          vec3 forest = mix(vec3(0.040, 0.072, 0.018), vec3(0.085, 0.118, 0.034), meso) * (0.55 + gl0 * 1.6);
           vec3 city = grass;
           if ((1.0 - w.r) * (1.0 - w.g) * (1.0 - w.b) * (1.0 - rk) > 0.004) {
           vec3 cityC = tex2g(tCity, p / 5.0, far, gx / 5.0, gy / 5.0) * vec3(2.0, 1.93, 1.80) * mix(0.72, 1.12, meso);
@@ -448,8 +456,8 @@ export class TerrainSystem {
           // Swash zone: wet sand is darker and mirror-smooth
           float wet = 1.0 - smoothstep(0.12, 0.75, vW.y + (meso - 0.5) * 0.35);
           // Closed jungle canopy seen from afar: crown-sized domes with shaded gaps
-          vec2 cq = p / 11.0 + wob * 1.5, ci = floor(cq); float cd = 9.0, cv = 0.0;
-          if (w.b > 0.02 && aa < 11.0) { for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) { vec2 g = ci + vec2(i, j); vec2 o = vec2(dnHash(g), dnHash(g + 57.0)); float d = length(cq - g - o) / (0.75 + 0.5 * dnHash(g + 9.0)); if (d < cd) { cd = d; cv = dnHash(g + 21.0); } }
+          vec2 cq = p / 11.0 + wob * 1.5, ci = floor(cq); float cd = 9.0, cv = 0.0; vec2 cg = ci;
+          if (w.b > 0.02 && aa < 11.0) { for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) { vec2 g = ci + vec2(i, j); vec2 o = vec2(dnHash(g), dnHash(g + 57.0)); float d = length(cq - g - o); if (d < cd * 1.25) { d /= 0.75 + 0.5 * dnHash(g + 9.0); if (d < cd) { cd = d; cg = g; } } } cv = dnHash(cg + 21.0);
             float cf2 = 1.0 - smoothstep(4.0, 11.0, aa); vec3 cr = mix(vec3(0.030, 0.062, 0.014), vec3(0.105, 0.135, 0.036), cv * 0.75 + macro * 0.25) * mix(1.25, 0.30, smoothstep(0.1, 0.85, cd));
             alb = mix(alb, mix(vec3(0.050, 0.078, 0.021), cr, cf2), w.b * (1.0 - rk) * mix(0.55, 1.0, smoothstep(30.0, 160.0, camD))); }
           else alb = mix(alb, vec3(0.050, 0.078, 0.021), w.b * (1.0 - rk));

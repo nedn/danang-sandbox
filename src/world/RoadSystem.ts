@@ -717,9 +717,23 @@ export class RoadSystem {
     }
   }
 
+  private readonly deckNear = new Set<string>();
+  private readonly deckArea = new Set<number>();
+
   private deckHeightAt(x: number, z: number): number {
     let y = -Infinity;
     const gx = Math.floor(x / 30), gz = Math.floor(z / 30);
+    // Called hundreds of times a frame, nearly always nowhere near a deck
+    if (this.deckNear.size !== this.decks.size) {
+      this.deckNear.clear();
+      this.deckArea.clear();
+      for (const k of this.decks.keys()) {
+        const [a, b] = k.split(',').map(Number);
+        this.deckNear.add(k);
+        for (let i = -1; i <= 1; i++) for (let j = -1; j <= 1; j++) this.deckArea.add((a + i) * 65536 + b + j);
+      }
+    }
+    if (!this.deckArea.has(gx * 65536 + gz)) return y;
     for (let i = -1; i <= 1; i++) for (let j = -1; j <= 1; j++) {
       const l = this.decks.get(`${gx + i},${gz + j}`);
       if (l) for (const d of l) if ((x - d.x) ** 2 + (z - d.z) ** 2 < d.r * d.r) y = Math.max(y, d.y);
@@ -936,7 +950,7 @@ export class RoadSystem {
       const t = Math.max(0, Math.min(1, along));
       const px = seg.x1 + t * dx;
       const pz = seg.z1 + t * dz;
-      const d = Math.hypot(x - px, z - pz);
+      const d = Math.sqrt((x - px) ** 2 + (z - pz) ** 2);
       if (d > seg.halfWidth + seg.walkWidth) continue;
 
       const centerY = seg.y1 + (seg.y2 - seg.y1) * t;

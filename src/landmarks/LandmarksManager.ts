@@ -5,6 +5,7 @@ import { AmbientLife } from './AmbientLife';
 import { CityLandmarks } from './CityLandmarks';
 import { DragonBridge } from './DragonBridge';
 import { HanRiverBridges } from './HanRiverBridges';
+import { SceneCuller } from '../render/SceneCuller';
 import { mergeStaticMeshes } from '../render/mergeStatic';
 
 export interface LandmarksStats {
@@ -55,6 +56,8 @@ export class LandmarksManager {
     mergeStaticMeshes(this.group, mergeSources, (i) => fixed.forEach((f) => f.update(0.02, i * 1.37, (i % 5) / 4)));
 
     scene.add(this.group);
+    this.group.updateMatrixWorld(true);
+    this.airportAndBeach.still.forEach((g) => SceneCuller.freeze(g));
 
     // Wire on-demand Dragon Bridge fire & water show directly onto WorldQuery
     world.triggerDragonShow = () => this.triggerDragonShow();

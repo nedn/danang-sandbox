@@ -276,18 +276,23 @@ class Occupancy {
       hi = Math.max(hi, z);
     }
     const r0 = Math.max(0, Math.floor((lo - this.z0) / this.cell)), r1 = Math.min(this.h - 1, Math.floor((hi - this.z0) / this.cell));
-    const xs: number[] = [];
-    for (let r = r0; r <= r1; r++) {
-      const z = this.z0 + (r + 0.5) * this.cell;
-      xs.length = 0;
-      for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
-        const [xa, za] = ring[i], [xb, zb] = ring[j];
-        if (za > z !== zb > z) xs.push(xa + ((xb - xa) * (z - za)) / (zb - za));
+    if (r1 < r0) return;
+    // Each edge only visits the rows it spans: coastline rings have thousands of edges and rows
+    const rows: number[][] = Array.from({ length: r1 - r0 + 1 }, () => []);
+    for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+      const [xa, za] = ring[i], [xb, zb] = ring[j];
+      const e0 = Math.max(r0, Math.floor((Math.min(za, zb) - this.z0) / this.cell) - 1), e1 = Math.min(r1, Math.floor((Math.max(za, zb) - this.z0) / this.cell) + 1);
+      for (let r = e0; r <= e1; r++) {
+        const z = this.z0 + (r + 0.5) * this.cell;
+        if (za > z !== zb > z) rows[r - r0].push(xa + ((xb - xa) * (z - za)) / (zb - za));
       }
+    }
+    for (let r = r0; r <= r1; r++) {
+      const xs = rows[r - r0];
       xs.sort((a, b) => a - b);
       for (let k = 0; k + 1 < xs.length; k += 2) {
         const c0 = Math.max(0, Math.ceil((xs[k] - grow - this.x0) / this.cell - 0.5)), c1 = Math.min(this.w - 1, Math.floor((xs[k + 1] + grow - this.x0) / this.cell - 0.5));
-        for (let c = c0; c <= c1; c++) this.data[r * this.w + c] = value;
+        if (c1 >= c0) this.data.fill(value, r * this.w + c0, r * this.w + c1 + 1);
       }
     }
   }
@@ -1153,8 +1158,7 @@ export class BuildingSystem {
           this.glassMeshes.push(m);
         }
         if (k === 'glass' || k === 'trim') {
-          // Ledges are lost in the ripples: leave them out of the water mirror
-          m.onBeforeRender = (_r, _s, cam) => void (m.geometry.drawRange.count = cam.position.y < 0 ? 0 : Infinity);
+          m.userData.noMirror = true; // ledges are lost in the ripples
         }
       }
     }

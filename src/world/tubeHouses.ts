@@ -22,6 +22,8 @@ export const SKIRT = 1.5;
 
 /** Roof sheets are a few triangles each, so they batch into bigger tiles than the walls */
 const ROOF_CHUNK = 1100;
+/** Parapets, room interiors and normal maps are below a pixel beyond this */
+const FULL_RANGE = 280;
 
 export type RoofKind = 0 | 1 | 2 | 3; // flat terrace, tile gable, metal gable, metal canopy on posts over a terrace
 
@@ -196,7 +198,8 @@ function kitGeometry(name: KitName): THREE.BufferGeometry {
       return mergeGeometries([f, side.clone().translate(0.5, 0.5, 0.5), side.translate(-0.5, 0.5, 0.5)])!;
     }
     case 'leaf': {
-      const p = new THREE.PlaneGeometry(1, 1).translate(0, 0.42, 0);
+      const p = new THREE.PlaneGeometry(1, 1).translate(0, 0.42, 0), uv = p.attributes.uv;
+      for (let i = 0; i < uv.count; i++) uv.setXY(i, uv.getX(i) / 4, (uv.getY(i) + 1) / 4); // leafy sprig of the shared atlas
       return mergeGeometries([p, p.clone().rotateY(Math.PI / 3), p.clone().rotateY(-Math.PI / 3)])!;
     }
     case 'tank': {
@@ -304,7 +307,7 @@ export class TubeHouses {
   readonly houses: House[] = [];
   private readonly cells = new Map<number, number[]>();
   private readonly cache = new Map<number, { near: PackedKit; far: PackedKit }>();
-  private readonly shells: { mesh: THREE.InstancedMesh; depth: THREE.InstancedMesh; full: THREE.BufferGeometry; lite: THREE.BufferGeometry; x: number; z: number; r: number }[] = [];
+  private readonly shells: { depth: THREE.InstancedMesh; full: THREE.BufferGeometry; lite: THREE.BufferGeometry; x: number; z: number; r: number }[] = [];
   private readonly kit = {} as Record<KitName, THREE.InstancedMesh>;
   private readonly materials: THREE.Material[] = [];
   private readonly textures: THREE.Texture[] = [];
@@ -409,12 +412,7 @@ export class TubeHouses {
       mesh.matrixAutoUpdate = false;
       mesh.name = name;
       mesh.computeBoundingSphere();
-      // The water mirror only needs the waterfront blocks
-      const total = mesh.count, bs = mesh.boundingSphere!, reach = name === 'Houses_shell' ? 700 : 250;
-      mesh.onBeforeRender = (_r, _s, cam) => {
-        mesh.count = cam.position.y < 0 && Math.hypot(bs.center.x - cam.position.x, bs.center.z - cam.position.z) - bs.radius > reach ? 0 : total;
-      };
-      mesh.onAfterRender = () => void (mesh.count = total);
+      mesh.userData.mirrorRange = name === 'Houses_shell' ? 700 : 250; // the water mirror only needs the waterfront blocks
       this.group.add(mesh);
       return mesh;
     };
@@ -429,20 +427,21 @@ export class TubeHouses {
         s.setAttribute('iB', iB);
         return s;
       });
-      const mesh = inst(f, facade, c.bodies.m, c.bodies.c, 'Houses_shell');
+      // Plain boxes; SceneCuller swaps in parapets and full facade shading for the blocks within reach
+      const mesh = inst(l, this.facades[1], c.bodies.m, c.bodies.c, 'Houses_shell');
       const bs = mesh.boundingSphere!;
+      mesh.userData.lod = { geometry: f, material: this.facades[0], range: FULL_RANGE };
       // Rows of houses hide each other: laying depth first means the facade shader runs once per pixel
-      const depth = new THREE.InstancedMesh(f, depthMat, 0);
+      const depth = new THREE.InstancedMesh(l, depthMat, 0);
       depth.instanceMatrix = mesh.instanceMatrix;
       depth.count = mesh.count;
       depth.boundingSphere = bs;
       depth.matrixAutoUpdate = false;
       depth.renderOrder = -1;
       depth.name = 'Houses_depth';
-      const total = mesh.count;
-      depth.onBeforeRender = (_r, _s, cam) => void (depth.count = cam.position.y < 0 ? 0 : total); // not worth it in the water mirror
+      depth.userData = { noMirror: true, lod: { geometry: f, material: depthMat, range: FULL_RANGE } };
       this.group.add(depth);
-      this.shells.push({ mesh, depth, full: f, lite: l, x: bs.center.x, z: bs.center.z, r: bs.radius });
+      this.shells.push({ depth, full: f, lite: l, x: bs.center.x, z: bs.center.z, r: bs.radius });
     }
     this.buildKit();
   }
@@ -458,7 +457,7 @@ export class TubeHouses {
       box: paint, ac: paint, drum: paint, stool: paint, tank: metal,
       cloth: std({ vertexColors: true, roughness: 0.95, side: THREE.DoubleSide }),
       rail: instUv(std({ map: grille, alphaTest: 0.4, roughness: 0.5, metalness: 0.3, side: THREE.DoubleSide }), 'rail'),
-      leaf: std({ map: Assets.tex.tree_a_card, alphaTest: 0.4, roughness: 0.8, side: THREE.DoubleSide }),
+      leaf: std({ map: Assets.tex.veg_leaves, alphaTest: 0.4, roughness: 0.8, side: THREE.DoubleSide }),
       awning: scaleUv(std({ map: S.corrugated.diff, normalMap: S.corrugated.nor, roughnessMap: S.corrugated.arm, roughness: 1, metalness: 0.1, side: THREE.DoubleSide }), 2.2),
       sign: instUv(std({ map: sign, roughness: 0.4 }), 'sign', 0.55),
       blade: instUv(std({ map: blade.map, roughness: 0.4 }), 'sign', 0.55),
@@ -652,11 +651,6 @@ export class TubeHouses {
     this.lastDir.set(dx, dz);
     for (const s of this.shells) {
       s.depth.visible = Math.hypot(s.x - cam.x, s.z - cam.z) - s.r < 800;
-      const g = Math.hypot(s.x - cam.x, s.z - cam.z) - s.r < 260 && cam.y < 400 ? s.full : s.lite;
-      if (s.mesh.geometry !== g) {
-        s.mesh.geometry = s.depth.geometry = g;
-        s.mesh.material = this.facades[g === s.full ? 0 : 1];
-      }
     }
 
     // Height above the roofs eats into the reach: from the air only the closest blocks keep their fittings

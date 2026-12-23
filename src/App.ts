@@ -243,6 +243,9 @@ export class DaNangApp {
   private async precompile(): Promise<void> {
     this.world!.sky.prerender(this.renderer, 0, true);
     this.needsSkyBake = false;
+    this.camera.updateMatrixWorld();
+    this.culler.begin();
+    this.culler.prepare(this.camera, PASS.main, this.renderer.domElement.height); // creates the close-up variants too
     this.renderer.setRenderTarget(this.post.sceneRT);
     const linked = this.renderer.compileAsync(this.scene, this.camera);
     this.renderer.setRenderTarget(null);

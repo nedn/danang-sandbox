@@ -51,7 +51,29 @@ interface InstanceCells {
   matrices: Float32Array;
   colors: Float32Array | null;
   unit: number;
-  views: { pass: PassId; mesh: THREE.InstancedMesh; key: number }[];
+  /** Per-instance attributes that live on the geometry */
+  extras: { name: string; size: number; data: Float32Array }[];
+  views: CellView[];
+}
+
+interface CellView {
+  pass: PassId;
+  near: boolean;
+  mesh: THREE.InstancedMesh;
+  key: number;
+  capacity: number;
+}
+
+/**
+ * Optional hints that content systems leave in `userData`:
+ *  - noMirror: never drawn into the water reflection
+ *  - mirrorRange: instances further than this (metres) are left out of the reflection
+ *  - lod: closer than `range`, instances use this geometry/material instead of the mesh's own
+ */
+export interface CullHints {
+  noMirror?: boolean;
+  mirrorRange?: number;
+  lod?: { geometry: THREE.BufferGeometry; material: THREE.Material; range: number };
 }
 
 interface Entry {
@@ -200,6 +222,12 @@ export class SceneCuller {
     if (this.frame++ % 20 === 0) this.gather();
   }
 
+  /** Stops the per-frame matrix walk through a finished group whose objects never move */
+  static freeze(group: THREE.Object3D): void {
+    group.updateMatrixWorld(true);
+    group.updateMatrixWorld = () => {};
+  }
+
   /** Assigns the layer bit of `pass` to everything it needs, and points the camera at that layer */
   prepare(camera: THREE.Camera, pass: PassId, pixels: number): void {
     let view = this.views.get(camera);
@@ -209,7 +237,8 @@ export class SceneCuller {
     const c = this.v;
     for (const e of this.entries.values()) {
       const o = e.o;
-      let on = (!shadow || o.castShadow) && !(this.held.size && this.held.has(o));
+      const hints = o.userData as CullHints;
+      let on = (!shadow || o.castShadow) && !(pass === PASS.reflection && hints.noMirror) && !(this.held.size && this.held.has(o));
       if (on && !e.loose) {
         const s = o.matrixWorld.getMaxScaleOnAxis();
         c.copy(e.local.center).applyMatrix4(o.matrixWorld);
@@ -537,8 +566,9 @@ export class SceneCuller {
     const m = e.o as THREE.InstancedMesh;
     const g = m.geometry;
     const tris = (g.index ? g.index.count : g.attributes.position.count) / 3;
-    if (m.count < 24 || tris * m.count < 4000 || e.local.radius < INSTANCE_CELL * 1.5 || m.morphTexture || m.instanceMatrix.usage !== THREE.StaticDrawUsage) return;
-    if (Object.values(g.attributes).some((a) => (a as THREE.InstancedBufferAttribute).isInstancedBufferAttribute)) return;
+    if (m.count < 24 || (tris * m.count < 4000 && !m.userData.lod) || e.local.radius < INSTANCE_CELL * 1.5 || m.morphTexture || m.instanceMatrix.usage !== THREE.StaticDrawUsage) return;
+    const own = Object.entries(g.attributes).filter(([, a]) => (a as THREE.InstancedBufferAttribute).isInstancedBufferAttribute) as [string, THREE.InstancedBufferAttribute][];
+    if (own.length && !m.userData.lod) return;
     const n = m.count, src = m.instanceMatrix.array;
     const cells = new Map<number, number[]>();
     for (let i = 0; i < n; i++) {
@@ -549,6 +579,7 @@ export class SceneCuller {
     }
     const sphere = new Float32Array(cells.size * 4), first = new Uint32Array(cells.size + 1);
     const matrices = new Float32Array(n * 16), colors = m.instanceColor ? new Float32Array(n * 3) : null;
+    const extras = own.map(([name, a]) => ({ name, size: a.itemSize, data: new Float32Array(n * a.itemSize) }));
     const c = g.boundingSphere!.center;
     const box = new THREE.Box3(), p = new THREE.Vector3(), mat = new THREE.Matrix4();
     let at = 0, k = 0;
@@ -558,6 +589,10 @@ export class SceneCuller {
       for (const i of l) {
         mat.fromArray(src, i * 16).toArray(matrices, at * 16);
         if (colors) colors.set((m.instanceColor!.array as Float32Array).subarray(i * 3, i * 3 + 3), at * 3);
+        own.forEach(([, a], x) => {
+          const k = a.itemSize;
+          for (let q = 0; q < k; q++) extras[x].data[at * k + q] = a.array[i * k + q];
+        });
         box.expandByPoint(p.copy(c).applyMatrix4(mat));
         at++;
       }
@@ -567,84 +602,133 @@ export class SceneCuller {
     first[k] = at;
     const old = e.cells;
     if (old) this.dropCells(e);
-    e.cells = { source: m, version: m.instanceMatrix.version, count: n, rebuilds: (old?.rebuilds ?? 0) + 1, sphere, first, matrices, colors, unit: e.unit, views: [] };
+    e.cells = { source: m, version: m.instanceMatrix.version, count: n, rebuilds: (old?.rebuilds ?? 0) + 1, sphere, first, matrices, colors, unit: e.unit, extras, views: [] };
   }
 
   private dropCells(e: Entry): void {
     for (const v of e.cells!.views) {
       v.mesh.removeFromParent();
-      v.mesh.dispose();
+      this.release(v.mesh, e.cells!);
     }
     e.cells = null;
   }
 
-  /** Fills this pass's private copy with the instances it can see. Returns false when the original must be drawn. */
+  private release(mesh: THREE.InstancedMesh, c: InstanceCells): void {
+    mesh.dispose();
+    if (c.extras.length) mesh.geometry.dispose();
+  }
+
+  /** Gives a view room for `count` instances; buffers only ever grow */
+  private reserve(v: CellView, c: InstanceCells, count: number): void {
+    if (count <= v.capacity) return;
+    if (v.capacity) this.release(v.mesh, c);
+    v.capacity = Math.min(c.count, Math.max(count, Math.ceil(v.capacity * 1.5), 64));
+    const attr = (size: number) => new THREE.InstancedBufferAttribute(new Float32Array(v.capacity * size), size).setUsage(THREE.DynamicDrawUsage) as THREE.InstancedBufferAttribute;
+    v.mesh.instanceMatrix = attr(16);
+    if (c.colors) v.mesh.instanceColor = attr(3);
+    if (!c.extras.length) return;
+    const src = v.mesh.geometry, g = new THREE.BufferGeometry();
+    for (const [k, a] of Object.entries(src.attributes)) g.setAttribute(k, a);
+    for (const x of c.extras) g.setAttribute(x.name, attr(x.size));
+    g.setIndex(src.index);
+    g.boundingSphere = src.boundingSphere;
+    v.mesh.geometry = g;
+  }
+
+  /** Fills this pass's private copies with the instances it can see. Returns false when the original must be drawn. */
   private cull(e: Entry, c: InstanceCells, view: View, pass: PassId): boolean {
-    if (pass === PASS.shadow2) return false;
-    const src = c.source;
+    const src = c.source, hints = src.userData as CullHints, lod = hints.lod;
     if (src.instanceMatrix.version !== c.version || src.count !== c.count) {
       // Not static after all: rebuild a few times, then leave it alone
       if (c.rebuilds > 3) this.dropCells(e);
       else this.buildCells(e);
       return false;
     }
-    let v = c.views.find((x) => x.pass === pass);
+    const eye = view.eye;
+    let whole = pass === PASS.shadow2;
+    if (lod && !whole && pass <= PASS.reflection) {
+      // Far chunks are drawn as they are: static buffers, nothing to upload while the camera turns
+      const b = e.local;
+      whole = Math.hypot(b.center.x - eye.x, b.center.y - eye.y, b.center.z - eye.z) - b.radius > lod.range;
+    }
+    if (whole) {
+      for (const v of c.views) if (v.pass === pass) v.mesh.visible = false;
+      if (pass !== PASS.reflection || !hints.mirrorRange) return false;
+      const b = e.local;
+      return Math.hypot(b.center.x - eye.x, b.center.z - eye.z) - b.radius > hints.mirrorRange;
+    }
+    const w = src.matrixWorld.elements, s = src.matrixWorld.getMaxScaleOnAxis();
+    const faint = e.faint && pass < PASS.shadow0 ? FAINT_PIXELS / MIN_PIXELS[pass] : 1;
+    const reach = pass === PASS.reflection ? hints.mirrorRange ?? Infinity : Infinity;
+    const n = c.first.length - 1;
+    const near = this.seenNear, far = this.seenFar;
+    near.length = far.length = 0;
+    let keyNear = 7, keyFar = 7;
+    for (let i = 0; i < n; i++) {
+      const lx = c.sphere[i * 4], ly = c.sphere[i * 4 + 1], lz = c.sphere[i * 4 + 2], r = c.sphere[i * 4 + 3] * s;
+      const x = w[0] * lx + w[4] * ly + w[8] * lz + w[12], y = w[1] * lx + w[5] * ly + w[9] * lz + w[13], z = w[2] * lx + w[6] * ly + w[10] * lz + w[14];
+      if (!view.sees(x, y, z, r) || (!e.card && 2 * c.unit * s < view.minSize(x, y, z, r) * faint)) continue;
+      const d = lod || reach < Infinity ? Math.hypot(x - eye.x, y - eye.y, z - eye.z) - r : 0;
+      if (d > reach) continue;
+      if (lod && (pass === PASS.main ? d < lod.range : pass === PASS.shadow0)) {
+        near.push(i);
+        keyNear = (Math.imul(keyNear, 31) + i + 1) | 0;
+      } else {
+        far.push(i);
+        keyFar = (Math.imul(keyFar, 31) + i + 1) | 0;
+      }
+    }
+    if (lod) this.fill(c, pass, true, near, keyNear);
+    this.fill(c, pass, false, far, keyFar);
+    return true;
+  }
+  private readonly seenNear: number[] = [];
+  private readonly seenFar: number[] = [];
+
+  private fill(c: InstanceCells, pass: PassId, near: boolean, seen: number[], key: number): void {
+    const src = c.source, lod = near ? (src.userData as CullHints).lod : undefined;
+    let v = c.views.find((x) => x.pass === pass && x.near === near);
     if (!v) {
-      const mesh = new THREE.InstancedMesh(src.geometry, src.material, 0);
-      mesh.instanceMatrix = new THREE.InstancedBufferAttribute(new Float32Array(c.count * 16), 16);
-      if (c.colors) mesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(c.count * 3), 3);
-      mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+      if (!seen.length) return;
+      const mesh = new THREE.InstancedMesh(lod?.geometry ?? src.geometry, src.material, 0);
       mesh.frustumCulled = false;
       mesh.matrixAutoUpdate = false;
       mesh.name = src.name;
       mesh.userData.culledView = true;
       mesh.layers.mask = bit(pass);
+      v = { pass, near, mesh, key: -1, capacity: 0 };
+      c.views.push(v);
       src.add(mesh);
       mesh.updateMatrixWorld(true);
-      v = { pass, mesh, key: -1 };
-      c.views.push(v);
     }
     const mesh = v.mesh;
-    mesh.material = src.material;
+    mesh.material = lod?.material ?? src.material;
     mesh.castShadow = src.castShadow;
     mesh.receiveShadow = src.receiveShadow;
     mesh.renderOrder = src.renderOrder;
     mesh.customDepthMaterial = src.customDepthMaterial;
-    const w = src.matrixWorld.elements, s = src.matrixWorld.getMaxScaleOnAxis();
-    const faint = e.faint && pass < PASS.shadow0 ? FAINT_PIXELS / MIN_PIXELS[pass] : 1;
-    const n = c.first.length - 1;
-    const seen = this.seen;
-    let key = 7, k = 0;
-    for (let i = 0; i < n; i++) {
-      const lx = c.sphere[i * 4], ly = c.sphere[i * 4 + 1], lz = c.sphere[i * 4 + 2], r = c.sphere[i * 4 + 3] * s;
-      const x = w[0] * lx + w[4] * ly + w[8] * lz + w[12], y = w[1] * lx + w[5] * ly + w[9] * lz + w[13], z = w[2] * lx + w[6] * ly + w[10] * lz + w[14];
-      if (!view.sees(x, y, z, r) || (!e.card && 2 * c.unit * s < view.minSize(x, y, z, r) * faint)) continue;
-      seen[k++] = i;
-      key = (Math.imul(key, 31) + i + 1) | 0;
-    }
     if (key !== v.key) {
       v.key = key;
-      let at = 0;
-      for (let j = 0; j < k; j++) {
-        const a = c.first[seen[j]], b = c.first[seen[j] + 1];
-        mesh.instanceMatrix.array.set(c.matrices.subarray(a * 16, b * 16), at * 16);
-        if (c.colors) mesh.instanceColor!.array.set(c.colors.subarray(a * 3, b * 3), at * 3);
-        at += b - a;
+      let count = 0;
+      for (const i of seen) count += c.first[i + 1] - c.first[i];
+      this.reserve(v, c, count);
+      const parts: [THREE.InstancedBufferAttribute, Float32Array, number][] = [[mesh.instanceMatrix, c.matrices, 16]];
+      if (c.colors) parts.push([mesh.instanceColor!, c.colors, 3]);
+      for (const x of c.extras) parts.push([mesh.geometry.attributes[x.name] as THREE.InstancedBufferAttribute, x.data, x.size]);
+      for (const [attr, data, size] of parts) {
+        let at = 0;
+        for (const i of seen) {
+          attr.array.set(data.subarray(c.first[i] * size, c.first[i + 1] * size), at);
+          at += (c.first[i + 1] - c.first[i]) * size;
+        }
+        attr.clearUpdateRanges();
+        attr.addUpdateRange(0, at);
+        attr.needsUpdate = true;
       }
-      mesh.count = at;
-      mesh.instanceMatrix.clearUpdateRanges();
-      mesh.instanceMatrix.addUpdateRange(0, at * 16);
-      mesh.instanceMatrix.needsUpdate = true;
-      if (c.colors) {
-        mesh.instanceColor!.clearUpdateRanges();
-        mesh.instanceColor!.addUpdateRange(0, at * 3);
-        mesh.instanceColor!.needsUpdate = true;
-      }
+      mesh.count = count;
     }
     mesh.visible = mesh.count > 0;
-    return true;
   }
-  private readonly seen: number[] = [];
 
   getStats(): Record<string, number> {
     let cells = 0, clustered = 0;
