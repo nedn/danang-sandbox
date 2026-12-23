@@ -21,14 +21,16 @@ A browser-based 3D open-world sandbox of **Da Nang, Vietnam**, built from real *
 ## Graphics
 - **Physical sky**: Rayleigh/Mie/ozone scattering, raymarched volumetric clouds, image-based lighting re-baked from the live sky, height fog with sun scattering, stars and moon.
 - **HDR pipeline**: 3-cascade sun shadows, MSAA, ambient occlusion, bloom, god rays, ACES filmic grade.
-- **City**: per-pixel facades with recessed windows, room interiors, balconies and Vietnamese shop signs; photo-textured terrain, asphalt and pavements; street lamps and power lines; parked scooters and pedestrians.
+- **City**: dense rows of Vietnamese tube houses and varied hotel towers with balconies, awnings, shop signs and lit rooms; kerbed pavements, street furniture, food carts and power lines; scooter-heavy traffic and animated pedestrians.
+- **Landmarks**: every landmark is modelled in its own file under `src/landmarks/`.
 - **Water**: planar reflections, depth-based colour, caustics, sun glitter and surf.
-- **Foliage**: trees baked from photogrammetry-grade scans, near/far level of detail, wind and leaf translucency.
+- **Foliage**: eight tree species including flame trees, crape myrtle and palms, near/far level of detail, wind and leaf translucency.
+- **Performance**: per-pass culling of merged and instanced meshes (`src/render/SceneCuller.ts`), level of detail, and water reflections only when water is visible.
 - **Quality tiers** are picked from the device and resolution adapts at runtime. Force one with `?quality=low|medium|high`.
 
 Between the real OSM footprints, gaps along streets are filled with **procedurally generated houses** - these are not OSM data. Shop names are invented.
 
-Textures and tree scans in `public/textures/` come from [Poly Haven](https://polyhaven.com) (CC0).
+Most textures come from [Poly Haven](https://polyhaven.com) (CC0). All model, texture and technique credits and licences are in [`public/CREDITS.md`](public/CREDITS.md).
 
 ## Run Locally
 ```bash
