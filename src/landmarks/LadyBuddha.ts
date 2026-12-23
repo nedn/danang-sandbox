@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import type { WorldQuery } from '../core/types';
 import { Assets } from '../render/Assets';
-import { solidBox, solidRound } from './solids';
+import { solidBox, solidRing, solidRound } from './solids';
 import { addVietRoof, bakeFloodlight, canvasTexture, drapedPaving, floodlitMarble, instanced, loadSculpt, Parts, place } from './sculpt';
 
 /** Faces the sea to the south-south-west, with Son Tra mountain behind */
@@ -130,11 +130,37 @@ export class LadyBuddha {
 
     // Solid shapes must exist straight away; the visuals follow without holding up loading
     const s = this.frame(x, this.baseY, z, YAW);
-    solidRound(world, s, 0, 0, 24, -20, 1.8);
+    // Lower terrace, notched where the stair climbs on to it
+    const rim: [number, number][] = [[4.9, 21], [4.9, 23.5]];
+    for (let i = 1; i < 24; i++) rim.push([Math.sin(0.2 + (i / 24) * 5.88) * 24, Math.cos(0.2 + (i / 24) * 5.88) * 24]);
+    solidRing(world, s, [...rim, [-4.9, 23.5], [-4.9, 21]], -20, 1.8);
+    const oct = Math.PI / 8, side = 24.1 * Math.cos(oct), half = 24.1 * Math.sin(oct);
+    for (let k = 0; k < 8; k++) for (const [a, b] of k ? [[-half, half]] : [[-half, -5.2], [5.2, half]]) {
+      const c = Math.cos(k * oct * 2), n = Math.sin(k * oct * 2);
+      const at = (t: number, r: number): [number, number] => [n * r + c * t, c * r - n * t];
+      solidRing(world, s, [at(a, side - 0.2), at(b, side - 0.2), at(b, side + 0.2), at(a, side + 0.2)], 1.9, 3.3, true);
+    }
+    for (const q of [-1, 1]) {
+      solidBox(world, s, q * 5.5, 29.6, 0.9, 13, -20, 3, true);
+      solidBox(world, s, q * 6.16, 37.2, 2.4, 2.4, -20, 3, true);
+    }
     solidRound(world, s, 0, 0, 19, 0, 8);
     solidRound(world, s, 0, 0, 9, 8, LOTUS_TOP + 66);
     const p = this.frame(x + HALL.x, this.hallY, z + HALL.z, 0);
-    solidBox(world, p, 0, 0, 34, 23, -20, 14);
+    // Platform (open at the front stair), the hall on it, its columns and front balustrade
+    solidRing(world, p, [[-17, -11.5], [17, -11.5], [17, 11.5], [6.4, 11.5], [6.4, 10], [-6.4, 10], [-6.4, 11.5], [-17, 11.5]], -20, -0.3);
+    solidBox(world, p, 0, -0.6, 27.3, 13.3, -20, 14);
+    for (const cz of [9.2, -9.8]) for (const cx of [-15.3, -10.6, -5.6, 5.6, 10.6, 15.3]) solidRound(world, p, cx, cz, 0.7, -0.3, 7, true);
+    for (const q of [-1, 1]) {
+      solidBox(world, p, q * 12.2, 11.4, 9.6, 0.4, -0.1, 1.4, true);
+      solidBox(world, p, q * 6.9, 14.6, 0.8, 6.2, -8, 0.2, true);
+    }
+    const yard = this.frame(x + HALL.x, 0, z + HALL.z, 0), gy = (dx: number, dz: number) => this.ground(HALL.x + dx, HALL.z + dz);
+    for (const q of [-1, 1]) for (const [a, b] of q < 0 ? [[12, 34], [34, 56]] : [[12, 16], [28.5, 56]]) {
+      solidBox(world, yard, q * 20.6, (a + b) / 2, 0.6, b - a, Math.min(gy(q * 20.6, a), gy(q * 20.6, b)) - 1, Math.max(gy(q * 20.6, a), gy(q * 20.6, b)) + 1.8, true);
+    }
+    solidRound(world, yard, 0, 27, 2, gy(0, 27) - 1, gy(0, 27) + 3.4, true);
+    this.addFloors();
     for (const gx of [-12.4, -5.2, 5.2, 12.4]) solidBox(world, p, gx, COURT.z1, 1.6, 2.4, -12, 9);
     const bell = this.frame(x - 54, this.world.getTerrainHeight(x - 54, z - 4), z - 4, 0);
     solidBox(world, bell, 0, 0, 8.4, 8.4, -8, 5);
@@ -146,6 +172,33 @@ export class LadyBuddha {
     });
     void this.loadStatue();
     void this.loadProps();
+  }
+
+  /** Paving, terraces and steps to walk on, matching what buildPlinth and buildPagoda draw */
+  private addFloors(): void {
+    const { x, z, baseY, hallY } = this, c = Math.cos(YAW), s = Math.sin(YAW);
+    this.world.addFloor?.({
+      x0: x - 66, x1: x + PLAZA_R, z0: z - PLAZA_R, z1: z + PLAZA_R,
+      heightAt: (wx, wz) => {
+        const dx = wx - x, dz = wz - z, r = Math.hypot(dx, dz);
+        let h = r < PLAZA_R ? this.ground(dx, dz) + LIFT : -Infinity;
+        if (dx > HALL.x + COURT.x1 - 1 && dx < -30 && dz > 20 && dz < 28) h = Math.max(h, this.ground(dx, dz) + LIFT + 0.25);
+        const lx = c * dx - s * dz, lz = s * dx + c * dz;
+        if (r < 23.9) h = Math.max(h, baseY + 2);
+        if (Math.abs(lx) < 5.1 && lz > 20 && lz < 37) h = Math.max(h, baseY + Math.min(2, 1.85 - (lz - 22.7) * 0.5));
+        return h;
+      },
+    });
+    this.world.addFloor?.({
+      x0: x + HALL.x + COURT.x0, x1: x + HALL.x + COURT.x1, z0: z + HALL.z - 11.5, z1: z + HALL.z + COURT.z1 + 6,
+      heightAt: (wx, wz) => {
+        const dx = wx - x - HALL.x, dz = wz - z - HALL.z;
+        let h = dz > COURT.z0 ? this.ground(dx + HALL.x, dz + HALL.z) + LIFT : -Infinity;
+        if (Math.abs(dx) < 17 && dz < 11.6) h = Math.max(h, hallY);
+        if (Math.abs(dx) < 6.5 && dz >= 11.6 && dz < 18) h = Math.max(h, hallY - Math.max(0, (dz - 11.8) * 0.56 + 0.1));
+        return h;
+      },
+    });
   }
 
   private frame(x: number, y: number, z: number, yaw: number): THREE.Group {

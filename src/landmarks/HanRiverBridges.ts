@@ -297,6 +297,7 @@ export class HanRiverBridges {
       z2,
       width,
       deckHeight: peakY,
+      median: { width: width * 0.133, height: 0.34 },
     });
 
     const deck = buildBridgeDeck({

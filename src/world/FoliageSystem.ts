@@ -1,7 +1,8 @@
+import { fadeBeforePlayer } from '../render/chaseFade';
 import * as THREE from 'three';
 import type { LanduseData, RoadsData } from '../core/types';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
-import { latLonToWorld } from '../core/geo';
+import { HERO_DECKS, LANDMARKS, latLonToWorld } from '../core/geo';
 import { Assets } from '../render/Assets';
 import { quality } from '../render/quality';
 import type { BuildingSystem } from './BuildingSystem';
@@ -421,6 +422,7 @@ function palmMaterials(): { trunk: THREE.MeshStandardMaterial; crown: THREE.Mesh
       Object.assign(sh.uniforms, sway);
       sh.vertexShader = vtx(sh.vertexShader);
       if (frag) sh.fragmentShader = frag(sh.fragmentShader);
+      fadeBeforePlayer(sh);
     };
     return m;
   };
@@ -540,7 +542,15 @@ export class FoliageSystem {
       const xs = ap.polygon.map((p) => p[0]), zs = ap.polygon.map((p) => p[1]);
       return [Math.min(...xs), Math.max(...xs), Math.min(...zs), Math.max(...zs)];
     });
+    // Nothing may grow up through a bridge deck, or between an arriving player and the landmark they came to see
+    const clearways: [number, number, number, number, number][] = HERO_DECKS.map(([x1, z1, x2, z2, w]) => [x1, z1, x2, z2, w / 2 + 4]);
+    for (const l of LANDMARKS) {
+      if (l.defaultMode === 'plane' || l.defaultMode === 'boat') continue;
+      const [sx, sz] = latLonToWorld(l.spawnLat, l.spawnLon), fx = Math.sin(l.heading), fz = -Math.cos(l.heading);
+      clearways.push([sx - fx * 14, sz - fz * 14, sx + fx * 12, sz + fz * 12, 12], [sx, sz, sx + fx * 60, sz + fz * 60, 7]);
+    }
     const isRestricted = (x: number, z: number): boolean => {
+      for (const [x1, z1, x2, z2, r] of clearways) if (distToSegment(x, z, x1, z1, x2, z2) < r) return true;
       if (Math.hypot(x - buddhaX, z - buddhaZ) < 110 || Math.hypot(x - buddhaX + 86, z - buddhaZ - 32) < 52) return true; // statue, pagoda courtyard
       for (const [x1, z1, x2, z2] of runwaySegs) {
         if (distToSegment(x, z, x1, z1, x2, z2) < 170) return true;
@@ -569,6 +579,7 @@ export class FoliageSystem {
         if (!pointInRing(px, pz, b.polygon)) continue;
         const h = terrain.getTerrainHeight(px, pz);
         if (h < 0.7 || h > 11.5 || water.isWater(px, pz) || roads.isOnRoad(px, pz, 4) || isRestricted(px, pz)) continue;
+        if (pz > -1480 && pz < 1710 && [10, 20, 30, 40].some((d) => water.isWater(px + d, pz))) continue; // umbrella rows
         palms.push({ x: px, y: h - 0.3, z: pz, s: 1.05 + rand() * 0.65, ry: rand() * Math.PI * 2 });
       }
     }
@@ -579,7 +590,8 @@ export class FoliageSystem {
         if (!water.isWater(x, z)) {
           const clusterCount = 2 + (rand() < 0.4 ? 1 : 0);
           for (let c = 0; c < clusterCount; c++) {
-            const px = x - 14 - rand() * 52;
+            // Along the resort strip the palms stand behind the rows of umbrellas
+            const px = x - (z > -1480 && z < 1710 ? 44 : 14) - rand() * (z > -1480 && z < 1710 ? 34 : 52);
             const pz = z + (rand() - 0.5) * 16;
             const h = terrain.getTerrainHeight(px, pz);
             if (h > 0.6 && h < 12.5 && !roads.isOnRoad(px, pz, 3.5) && !isRestricted(px, pz)) {

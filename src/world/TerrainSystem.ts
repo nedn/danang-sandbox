@@ -322,6 +322,34 @@ export class TerrainSystem {
     this.street.value = t;
   }
 
+  /** Marks where buildings stand (alpha of the street map), so yards and alleys are only painted on real city blocks */
+  setBuiltUp(solids: Iterable<{ ring: [number, number][] }>): void {
+    const t = this.street.value;
+    if (!t) return;
+    const n = t.image.width, data = t.image.data as Uint8Array, { minX, maxX, minZ, maxZ } = this.meta;
+    let a = new Float32Array(n * n), b = new Float32Array(n * n);
+    for (const { ring } of solids) for (const [x, z] of ring) {
+      const c = Math.floor(((x - minX) / (maxX - minX)) * n), r = Math.floor(((z - minZ) / (maxZ - minZ)) * n);
+      if (c >= 0 && r >= 0 && c < n && r < n) a[r * n + c] = 1;
+    }
+    // Two running box blurs along each axis: share of touched cells within about 30 m
+    const R = 3;
+    for (const step of [1, n, 1, n]) {
+      const line = step === 1 ? n : 1;
+      for (let l = 0; l < n; l++) {
+        let sum = 0;
+        for (let i = -R; i < n; i++) {
+          if (i + R < n) sum += a[l * line + (i + R) * step];
+          if (i - R - 1 >= 0) sum -= a[l * line + (i - R - 1) * step];
+          if (i >= 0) b[l * line + i * step] = sum / (2 * R + 1);
+        }
+      }
+      [a, b] = [b, a];
+    }
+    for (let i = 0; i < n * n; i++) data[i * 4 + 3] = Math.min(255, a[i] * 1200);
+    t.needsUpdate = true;
+  }
+
   private buildMaterial(): THREE.MeshStandardMaterial {
     const S = Assets.surfaces;
     const { minX, maxX, minZ, maxZ } = this.meta;
@@ -362,7 +390,7 @@ export class TerrainSystem {
           vec3 gr = tex2(tGrass, p / 3.2, far); float gl0 = dot(gr, vec3(0.33));
           vec3 grass = mix(vec3(0.105, 0.150, 0.045), vec3(0.175, 0.190, 0.072), macro) * (0.35 + gl0 * 2.3) * mix(0.78, 1.15, meso);
           vec3 forest = mix(vec3(0.040, 0.072, 0.018), vec3(0.085, 0.118, 0.034), meso) * (0.55 + gl0 * 1.6);
-          vec2 suv = (p - uBox.xy) * uBox.zw; vec3 st = texture2D(tStreet, suv).rgb;
+          vec2 suv = (p - uBox.xy) * uBox.zw; vec4 st = texture2D(tStreet, suv);
           float kerbD = st.g * 51.0, prom = st.b;
           sp.r *= 1.0 - smoothstep(0.1, 0.5, prom);
           vec3 w = smoothstep(0.12, 0.72, sp + (meso - 0.5) * 0.4);
@@ -405,7 +433,8 @@ export class TerrainSystem {
           plot = mix(plot, cityC * 1.15 * (1.0 - 0.35 * jt), al);
           // Hard-paved frontage, then open scrub once no street serves the land
           plot = mix(cityC * 1.1 * (1.0 - 0.35 * jt), plot, smoothstep(1.5, 5.0, kerbD + (meso - 0.5) * 3.0));
-          city = mix(plot, mix(earth, grass, 0.65), smoothstep(37.0, 45.0, kerbD + (macro - 0.5) * 10.0));
+          float open = max(smoothstep(37.0, 45.0, kerbD + (macro - 0.5) * 10.0), max(1.0 - smoothstep(0.25, 0.6, st.a + (meso - 0.5) * 0.3), smoothstep(19.0, 25.0, vW.y)));
+          city = mix(plot, mix(earth, grass, 0.65), open);
           // Riverside esplanade: granite setts with lawn panels
           if (prom > 0.35) {
           vec3 pv = mix(textureGrad(tPave, q / 2.4, gx / 2.4, gy / 2.4).rgb, vec3(0.135), 0.35 + 0.5 * far) / 0.135;

@@ -12,6 +12,11 @@ function add(world: WorldQuery, g: THREE.Object3D, local: [number, number][], y0
   world.addSolid({ ring, base: g.localToWorld(v.set(0, y0, 0)).y, top: g.localToWorld(v.set(0, y1, 0)).y, thin });
 }
 
+/** Makes an outline in the group's local space solid */
+export function solidRing(world: WorldQuery, g: THREE.Object3D, ring: [number, number][], y0: number, y1: number, thin = false): void {
+  add(world, g, ring, y0, y1, thin);
+}
+
 /** Makes a box in the group's local space solid */
 export function solidBox(world: WorldQuery, g: THREE.Object3D, cx: number, cz: number, w: number, d: number, y0: number, y1: number, thin = false): void {
   const a = w / 2, b = d / 2;

@@ -182,6 +182,11 @@ export class BeachScene {
     return (a.x + s[i].x + b.x) / 3;
   }
 
+  private offRoad(x: number, z: number): boolean {
+    for (const dx of [-3, 0, 3]) for (const dz of [-3, 0, 3]) if (this.world.getSurfaceHeight(x + dx, z + dz) > Math.max(0, this.ground(x + dx, z + dz)) + 0.05) return false;
+    return true;
+  }
+
   private ground(x: number, z: number): number {
     return this.world.getTerrainHeight(x, z);
   }
@@ -255,6 +260,12 @@ export class BeachScene {
     }
     for (let z = first; z < last; z += 5) floats.push({ x: this.shoreAt(z) + 44, z, yaw: 0 });
     for (let z = first; z < last; z += 60) buoys.push({ x: this.shoreAt(z) + 46, z, yaw: 0 });
+
+    // Where the coast road runs close to the water, keep it clear
+    for (const l of [umb, beds, beds2, towers, bars, racks, courts, boats, ...Object.values(people)]) {
+      const keep = l.filter((m) => this.offRoad(m.elements[12], m.elements[14]));
+      l.splice(0, l.length, ...keep);
+    }
 
     const S = low ? 0.55 : 1;
     const seg = low ? 18 : 28;

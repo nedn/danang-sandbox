@@ -56,6 +56,14 @@ export function worldToLatLon(x: number, z: number): [number, number] {
   return [lat, lon];
 }
 
+/** Centrelines and widths of the four modelled Han River bridges: [x1, z1, x2, z2, width] */
+export const HERO_DECKS: [number, number, number, number, number][] = [
+  [-337, -1, 340, -24, 37.5],
+  [-284, -1200, 236, -1270, 19.5],
+  [-108, 1231, 641, 1126, 34.5],
+  [-1337, -3170, 83, -4206, 22],
+];
+
 /** Canonical real-world coordinates of Da Nang's iconic landmarks */
 export const LANDMARKS: LandmarkPreset[] = [
   {
@@ -65,10 +73,11 @@ export const LANDMARKS: LandmarkPreset[] = [
     lat: 16.06105,
     lon: 108.22750,
     spawnLat: 16.06105,
-    spawnLon: 108.2248,
+    spawnLon: 108.228622, // under the crest of an arch, with the dragon's head beyond it
     yOffset: 10,
     defaultMode: 'motorbike',
     heading: Math.PI / 2, // facing East across Dragon Bridge
+    camPitch: -0.07,
     description: 'Iconic golden dragon-shaped steel arch bridge spanning the Han River, breathing fire & water.',
   },
   {
@@ -116,11 +125,11 @@ export const LANDMARKS: LandmarkPreset[] = [
     viName: 'Sân bay Quốc tế Đà Nẵng',
     lat: 16.0535,
     lon: 108.2022,
-    spawnLat: 16.0465,
-    spawnLon: 108.2020,
+    spawnLat: 16.046591,
+    spawnLon: 108.199982,
     yOffset: 2.0,
     defaultMode: 'plane',
-    heading: 0, // facing North down Runway 35L
+    heading: -0.14, // on the centreline of Runway 35R, facing the city end
     description: 'Dual runways right in the heart of Da Nang — throttle up and take off over the city!',
   },
   {
@@ -129,11 +138,12 @@ export const LANDMARKS: LandmarkPreset[] = [
     viName: 'Cầu Sông Hàn',
     lat: 16.0721,
     lon: 108.2271,
-    spawnLat: 16.0721,
-    spawnLon: 108.2242,
+    spawnLat: 16.071876,
+    spawnLon: 108.225051,
     yOffset: 9.0,
     defaultMode: 'car',
-    heading: Math.PI / 2,
+    heading: 1.437,
+    camPitch: 0.08,
     description: 'Vietnam\'s first swing bridge, connecting Hai Chau downtown with Son Tra.',
   },
   {
@@ -142,11 +152,12 @@ export const LANDMARKS: LandmarkPreset[] = [
     viName: 'Nhà thờ Con Gà',
     lat: 16.0666,
     lon: 108.2233,
-    spawnLat: 16.0666,
-    spawnLon: 108.2239,
+    spawnLat: 16.066508,
+    spawnLon: 108.223995,
     yOffset: 1.0,
     defaultMode: 'walk',
-    heading: -Math.PI / 2,
+    heading: -1.436,
+    camPitch: -0.2,
     description: 'Pastel pink Gothic church on Trần Phú Street topped with a rooster weathervane.',
   },
   {
@@ -155,11 +166,12 @@ export const LANDMARKS: LandmarkPreset[] = [
     viName: 'Cầu Trần Thị Lý & Vòng quay Mặt Trời',
     lat: 16.0501,
     lon: 108.2290,
-    spawnLat: 16.0501,
-    spawnLon: 108.2255,
+    spawnLat: 16.049691,
+    spawnLon: 108.225817,
     yOffset: 11.0,
     defaultMode: 'motorbike',
-    heading: Math.PI / 2,
+    heading: 1.46,
+    camPitch: -0.05,
     description: 'Soaring 145m slanted sail pylon spanning the Han River right beside the Sun Wheel.',
   },
   {
@@ -168,11 +180,12 @@ export const LANDMARKS: LandmarkPreset[] = [
     viName: 'Trung tâm Hành chính Đà Nẵng',
     lat: 16.0772,
     lon: 108.2223,
-    spawnLat: 16.0772,
-    spawnLon: 108.2245,
+    spawnLat: 16.075933,
+    spawnLon: 108.224004,
     yOffset: 1.5,
     defaultMode: 'walk',
-    heading: -Math.PI / 2,
+    heading: -0.915,
+    camPitch: -0.2,
     description: 'Iconic 34-story lighthouse/corn-cob glass tower on the Bạch Đằng waterfront.',
   },
 ];

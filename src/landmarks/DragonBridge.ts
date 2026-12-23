@@ -123,6 +123,7 @@ export class DragonBridge {
       z2: BRIDGE_Z2,
       width: BRIDGE_WIDTH,
       deckHeight: peakY,
+      median: { width: BRIDGE_WIDTH * 0.133, height: 0.34 },
     });
 
     const deck = buildBridgeDeck({

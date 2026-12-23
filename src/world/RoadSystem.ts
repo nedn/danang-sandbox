@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import type { RoadClass, RoadFeature, RoadsData, WaterData } from '../core/types';
-import { latLonToWorld } from '../core/geo';
+import { HERO_DECKS, latLonToWorld } from '../core/geo';
 import { Assets } from '../render/Assets';
 import { NOISE_GLSL } from '../render/shaderPatches';
 import { pointInRing, type TerrainSystem } from './TerrainSystem';
@@ -135,6 +135,33 @@ function isHeroBridgeRoad(road: RoadFeature): boolean {
     }
   }
   return false;
+}
+
+/** The parts of a bridge road that lie beyond the ends of its modelled deck, as ordinary streets */
+function approaches(road: RoadFeature): RoadFeature[] {
+  const [mx, mz] = road.points[road.points.length >> 1];
+  let deck = HERO_DECKS[0], best = Infinity;
+  for (const d of HERO_DECKS) {
+    const dist = Math.hypot(mx - (d[0] + d[2]) / 2, mz - (d[1] + d[3]) / 2);
+    if (dist < best) [deck, best] = [d, dist];
+  }
+  const [x1, z1, x2, z2] = deck, len = Math.hypot(x2 - x1, z2 - z1);
+  const along = (p: [number, number]) => ((p[0] - x1) * (x2 - x1) + (p[1] - z1) * (z2 - z1)) / len;
+  const out: RoadFeature[] = [];
+  // Reaches a little way under the deck so no seam of bare ground shows
+  for (const [edge, sign] of [[4, -1], [len - 4, 1]]) {
+    const pts: [number, number][] = [];
+    road.points.forEach((p, i) => {
+      const s = (along(p) - edge) * sign;
+      if (i) {
+        const q = road.points[i - 1], t = (along(q) - edge) * sign;
+        if (s > 0 !== t > 0) pts.push([q[0] + ((p[0] - q[0]) * t) / (t - s), q[1] + ((p[1] - q[1]) * t) / (t - s)]);
+      }
+      if (s > 0) pts.push(p);
+    });
+    if (pts.length > 1 && Math.hypot(pts[0][0] - pts[pts.length - 1][0], pts[0][1] - pts[pts.length - 1][1]) > 6) out.push({ ...road, id: `${road.id}-end${sign}`, points: pts, bridge: false });
+  }
+  return out;
 }
 
 /** Subdivide polyline so long segments smoothly follow hills & bridge arches */
@@ -273,8 +300,9 @@ export class RoadSystem {
   private roadCount = 0;
   private lampCount = 0;
 
-  constructor(scene: THREE.Scene, roadsData: RoadsData, private readonly terrain: TerrainSystem, water?: WaterData) {
+  constructor(scene: THREE.Scene, allRoads: RoadsData, private readonly terrain: TerrainSystem, water?: WaterData) {
     this.group.name = 'DaNangRoads';
+    const roadsData: RoadsData = { ...allRoads, roads: [...allRoads.roads, ...allRoads.roads.filter(isHeroBridgeRoad).flatMap(approaches)] };
     const chunks = new Map<string, RoadBucket>();
     const parapet = { pos: [] as number[], norm: [] as number[], idx: [] as number[] };
     const lamps: (Placement & { reach: number })[] = [];
@@ -894,7 +922,7 @@ export class RoadSystem {
     const list = this.spatialGrid.get(`${gx},${gz}`);
     let best = this.deckHeightAt(x, z);
     if (!list) return best;
-    let walkTop = -Infinity;
+    let walkTop = -Infinity, capTop = -Infinity, onSpan = false;
     const terrainClamp = Math.max(0.2, baseTerrainY);
     const hillBoost = baseTerrainY > 18 ? 0.42 : 0;
 
@@ -904,7 +932,8 @@ export class RoadSystem {
       const dx = seg.x2 - seg.x1;
       const dz = seg.z2 - seg.z1;
       const l2 = dx * dx + dz * dz;
-      const t = l2 > 0.001 ? Math.max(0, Math.min(1, ((x - seg.x1) * dx + (z - seg.z1) * dz) / l2)) : 0;
+      const along = l2 > 0.001 ? ((x - seg.x1) * dx + (z - seg.z1) * dz) / l2 : 0;
+      const t = Math.max(0, Math.min(1, along));
       const px = seg.x1 + t * dx;
       const pz = seg.z1 + t * dz;
       const d = Math.hypot(x - px, z - pz);
@@ -918,9 +947,15 @@ export class RoadSystem {
       if (seg.isBridge && fromY < roadTop - 2.5) continue;
 
       if (d <= seg.halfWidth) {
-        if (roadTop > best) best = roadTop;
+        // Beyond a segment's end its height is only a guess for the outside of bends: on a slope it would make steps
+        if (along !== t) capTop = Math.max(capTop, roadTop);
+        else {
+          onSpan = true;
+          if (roadTop > best) best = roadTop;
+        }
       } else if (roadTop + KERB > best) walkTop = Math.max(walkTop, roadTop + KERB);
     }
+    if (!onSpan && capTop > best) best = capTop;
     // Pavements stop at the kerb of whatever carriageway crosses them
     if (walkTop > best && !this.onAsphalt(x, z)) best = walkTop;
     return best;

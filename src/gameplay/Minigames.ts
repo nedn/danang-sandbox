@@ -50,7 +50,7 @@ export const MINIGAME_DEFS: MinigameDef[] = [
     subtitle: 'Motorbike Delivery',
     icon: '🥖',
     mode: 'motorbike',
-    timeLimit: 180,
+    timeLimit: 360, // 6.1 km in a straight line, at 21-26 m/s
     checkpointRadius: 22,
     description: 'Deliver hot bánh mì & cà phê sữa đá across 5 iconic Da Nang stops!',
     startLat: 16.0666,
@@ -70,7 +70,7 @@ export const MINIGAME_DEFS: MinigameDef[] = [
     subtitle: 'Boat Slalom',
     icon: '🚤',
     mode: 'boat',
-    timeLimit: 150,
+    timeLimit: 280, // 4.5 km at 18-24 m/s
     checkpointRadius: 28,
     description: 'Weave through 8 golden buoys underneath Da Nang’s iconic river bridges!',
     startLat: 16.0472,

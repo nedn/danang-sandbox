@@ -38,6 +38,13 @@ export class Collision {
     }
   }
 
+  /** Every solid once, for surveys of the built-up area */
+  footprints(): Set<Solid> {
+    const all = new Set<Solid>();
+    for (const l of this.grid.values()) for (const s of l) all.add(s);
+    return all;
+  }
+
   /** Top of the tallest full-size solid over a point, or -Infinity in the open */
   roofAt(x: number, z: number): number {
     const list = this.grid.get(key(Math.floor(x / CELL), Math.floor(z / CELL)));

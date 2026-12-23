@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { isMobile } from '../core/device';
+import { chaseReach } from '../render/chaseFade';
 import type { TravelMode, WorldQuery } from '../core/types';
 
 export type CameraMode = 'chase' | 'cinematic' | 'orbit';
@@ -84,11 +85,11 @@ export class CameraRig {
     return next;
   }
 
-  public snapBehind(heading: number, targetPos: THREE.Vector3, travelMode: TravelMode): void {
+  public snapBehind(heading: number, targetPos: THREE.Vector3, travelMode: TravelMode, pitch?: number): void {
     const preset = MODE_PRESETS[travelMode];
     this.manualActive = false;
     this.yaw = heading;
-    this.pitch = preset.pitch;
+    this.pitch = pitch ?? preset.pitch;
     this.timeSinceDrag = 10;
     const dist = preset.distance * this.zoomScale;
     this.currentPos.set(
@@ -123,6 +124,7 @@ export class CameraRig {
     speed: number,
     travelMode: TravelMode
   ): void {
+    chaseReach.value = this.manualActive || travelMode === 'plane' ? 0 : this.currentPos.distanceTo(targetPos);
     if (this.manualActive) {
       this.camera.position.copy(this.manualPos);
       this.camera.lookAt(this.manualLook);

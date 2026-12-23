@@ -279,7 +279,7 @@ export class PlayerController {
 
     this.setMode(targetMode, { silent: true, keepAltitude: true });
     this.vehicles.setTransform(this.pos.x, this.pos.y, this.pos.z, this.heading);
-    this.cameraRig.snapBehind(this.heading, this.pos, this.mode);
+    this.cameraRig.snapBehind(this.heading, this.pos, this.mode, landmark.camPitch);
     this.onModeChange?.(this.mode);
     this.onTeleport?.(landmark);
   }

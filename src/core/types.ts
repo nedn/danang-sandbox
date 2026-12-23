@@ -11,6 +11,8 @@ export interface LandmarkPreset {
   yOffset: number;
   defaultMode: TravelMode;
   heading: number;
+  /** Chase camera pitch on arrival, lower than the default to bring tall landmarks into frame */
+  camPitch?: number;
   description: string;
 }
 
@@ -143,10 +145,22 @@ export interface BridgeDeckSpan {
   width: number;
   /** Peak deck height above water (meters) */
   deckHeight: number;
+  /** Raised, kerbed strip down the middle: full width and height above the road */
+  median?: { width: number; height: number };
   /** Fraction of the length used by each ramp; the rest is level at deckHeight (default: one continuous arch) */
   ramp?: number;
   /** Railings run between these distances from the start, in meters; set by registerBridgeDeck */
   rails?: [number, number];
+}
+
+/** Paving, terraces and steps laid over the terrain inside a bounding box */
+export interface Floor {
+  x0: number;
+  x1: number;
+  z0: number;
+  z1: number;
+  /** Height of the walking surface, or -Infinity where there is none */
+  heightAt(x: number, z: number): number;
 }
 
 /** Something you cannot move through, as a footprint between two elevations */
@@ -193,6 +207,8 @@ export interface WorldQuery {
   getRoofHeight(x: number, z: number): number;
   /** Registers something solid that is not one of the generated buildings */
   addSolid(solid: Solid): void;
+  /** Registers something to stand on above the terrain */
+  addFloor?(floor: Floor): void;
   /** Moves a body, sliding it along walls and bridge railings */
   resolveMove(q: MoveQuery): MoveResult;
   getNearestRoadName(x: number, z: number): string;

@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import type { BridgeDeckSpan, MoveQuery, MoveResult, Solid, WorldDataBundle, WorldQuery } from '../core/types';
+import type { BridgeDeckSpan, Floor, MoveQuery, MoveResult, Solid, WorldDataBundle, WorldQuery } from '../core/types';
 import { SkySystem } from './SkySystem';
 import { TerrainSystem } from './TerrainSystem';
 import { WaterSystem } from './WaterSystem';
@@ -38,6 +38,7 @@ export class WorldManager implements WorldQuery {
   private elapsed = 0;
   private readonly viewDir = new THREE.Vector3();
   private readonly bridgeDecks: BridgeDeckSpan[] = [];
+  private readonly floors: Floor[] = [];
   private timeSpeed = 0; // hours per real second (0 = manual/preset lighting)
   private dragonShowHandler?: () => void;
 
@@ -53,6 +54,7 @@ export class WorldManager implements WorldQuery {
     this.buildings = new BuildingSystem(scene, data.buildings, this.terrain, data.landuse, data.roads, this.collision, data.water);
     this.foliage = new FoliageSystem(scene, this.terrain, this.water, this.roads, data.landuse, this.buildings, data.roads);
 
+    this.terrain.setBuiltUp(this.collision.footprints());
     mergeChunks(this.roads.group);
     mergeChunks(this.buildings.group);
 
@@ -73,6 +75,12 @@ export class WorldManager implements WorldQuery {
     const roadH = this.roads.getRoadHeight(x, z, terrainY, fromY);
     if (roadH > h) h = roadH;
 
+    for (const f of this.floors) {
+      if (x < f.x0 || x > f.x1 || z < f.z0 || z > f.z1) continue;
+      const y = f.heightAt(x, z);
+      if (y > h && fromY >= y - DECK_CLEARANCE) h = y;
+    }
+
     for (let i = 0; i < this.bridgeDecks.length; i++) {
       const span = this.bridgeDecks[i];
       const dx = span.x2 - span.x1;
@@ -88,7 +96,8 @@ export class WorldManager implements WorldQuery {
       const pz = span.z1 + dz * ct;
       const perpDist = Math.hypot(x - px, z - pz);
       if (perpDist <= span.width * 0.56) {
-        const deckY = this.deckHeight(span, ct);
+        let deckY = this.deckHeight(span, ct);
+        if (span.median && perpDist < span.median.width / 2) deckY += span.median.height;
         if (deckY > h && fromY >= deckY - DECK_CLEARANCE) h = deckY;
       }
     }
@@ -184,6 +193,10 @@ export class WorldManager implements WorldQuery {
 
   addSolid(solid: Solid): void {
     this.collision.add(solid);
+  }
+
+  addFloor(floor: Floor): void {
+    this.floors.push(floor);
   }
 
   resolveMove(q: MoveQuery): MoveResult {

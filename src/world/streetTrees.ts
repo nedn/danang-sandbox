@@ -1,3 +1,4 @@
+import { fadeBeforePlayer } from '../render/chaseFade';
 import * as THREE from 'three';
 import { Assets } from '../render/Assets';
 import { quality } from '../render/quality';
@@ -437,6 +438,7 @@ export function treeMaterial(shadeOffset: number): THREE.MeshStandardMaterial {
       .replace('#include <normal_fragment_maps>', 'normal = normalize((viewMatrix * vec4(vNw + (tc.rgb - 0.1) * gLeaf * 0.9, 0.0)).xyz);')
       .replace('#include <lights_physical_fragment>', LEAF_GLOSS)
       .replace('#include <lights_fragment_end>', TRANSLUCENCY);
+    fadeBeforePlayer(sh);
   };
   return mat;
 }

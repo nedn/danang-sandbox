@@ -1,7 +1,7 @@
 import { APT, aptToWorld } from './airportSite';
 import * as THREE from 'three';
 import type { BuildingsData, BuildingStyle, LanduseData, RoadsData, WaterData } from '../core/types';
-import { LANDMARKS, latLonToWorld } from '../core/geo';
+import { LANDMARKS, HERO_DECKS, latLonToWorld } from '../core/geo';
 import { Assets } from '../render/Assets';
 import { quality } from '../render/quality';
 import { createFacadeMaterial, facadeUniforms } from './facadeMaterial';
@@ -477,6 +477,14 @@ export class BuildingSystem {
   /** True when any part of a footprint sits in water, a hero landmark's grounds or a runway clearway */
   private blocked(ring: Pt[]): boolean {
     let cx = 0, cz = 0;
+    // Nor may one stand on a bridge deck: the modelled decks run straighter than the mapped ones
+    for (const [x1, z1, x2, z2, w] of HERO_DECKS) {
+      const near = (x: number, z: number) => distToSeg(x, z, x1, z1, x2, z2) < w / 2 + 1;
+      for (let i = 0; i < ring.length; i++) {
+        const [x, z] = ring[i], [nx, nz] = ring[(i + 1) % ring.length], n = Math.ceil(Math.hypot(nx - x, nz - z) / 8);
+        for (let k = 0; k < n; k++) if (near(x + ((nx - x) * k) / n, z + ((nz - z) * k) / n)) return true;
+      }
+    }
     for (let i = 0; i < ring.length; i++) {
       const [x, z] = ring[i], [nx, nz] = ring[(i + 1) % ring.length];
       cx += x / ring.length;
@@ -510,6 +518,7 @@ export class BuildingSystem {
     for (const r of real) occ.fill(r, 1, 1);
     for (const a of landuse.areas) if (a.kind !== 'residential' && a.kind !== 'commercial' && a.polygon.length >= 3) occ.fill(a.polygon);
     for (const w of this.waterPolys) occ.fill(w.outer, 1, 3);
+    for (const [x1, z1, x2, z2, w] of HERO_DECKS) occ.line([x1, z1], [x2, z2], w / 2 + 1, 1);
     for (const e of HERO_EXCLUSIONS) occ.disc(e.x, e.z, e.r + 22);
     for (const o of HERO_OBBS) occ.fill(obbCorners(o, 18));
     for (const l of LANDMARKS) {
@@ -599,6 +608,10 @@ export class BuildingSystem {
         }
       }
     };
+    // The avenues that lead in from the airport come first, or arriving players find bare land
+    const [gx, gz] = aptToWorld(500, 340);
+    const arrival = lines.filter((l) => l.r.points.some(([x, z]) => Math.hypot(x - gx, z - gz) < 1000));
+    for (let k = 0; k < (quality.level === 'high' ? 3 : 1); k++) for (const l of arrival) if (this.infillCount < cap && (k === 0 || l.r.cls !== 'service')) row(l, k);
     // Street fronts of a district first, then its interiors, working outwards
     for (let band = 0; band < 9000 && this.infillCount < cap; band += 500) {
       const near = lines.filter((l) => l.d >= band && l.d < band + 500);
