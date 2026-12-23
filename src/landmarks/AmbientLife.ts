@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { latLonToWorld } from '../core/geo';
-import type { RoadsData, WorldQuery } from '../core/types';
+import type { RoadsData, TravelMode, WorldQuery } from '../core/types';
 import { quality } from '../render/quality';
 import * as M from '../render/models';
 import { createFleetMaterial, loadFleetParts, LodFleet, type FleetUniforms } from '../render/fleet';
@@ -36,8 +36,15 @@ interface TrafficAgent {
   ox: number;
   oz: number;
   x: number;
+  y: number;
   z: number;
   want: number;
+  /** lane being steered to */
+  lane: number;
+  fx: number;
+  fz: number;
+  /** seconds spent standing still */
+  stuck: number;
 }
 
 interface BoatAgent {
@@ -83,6 +90,11 @@ const LIVERY: [THREE.Color, THREE.Color | null][] = (
   [[MAI_LINH, 0x39d17c], [0xf0f1f2, 0], [VINASUN, 0xffffff], [0x15181c, 0], [XANH_SM, 0x66fff2], [0xb4bac0, 0], [MAI_LINH, 0x39d17c], [0x7c161c, 0], [VINASUN, 0xff5a48], [0x20395c, 0], [0xe7e4da, 0], [0x4c5258, 0]] as [number, number][]
 ).map(([a, b]) => [lin(a), b ? lin(b) : null]);
 const BUS_COLORS = [0xf0b91e, 0x2f8f4e, 0xe8e9e6, 0x2468a8].map(lin);
+
+/** Half widths and heights by CARS index */
+const CAR_HALF_W = [0.92, 1.0, 0.92, 1.0, 0.95, 1.02, 1.25, 0.5];
+const CAR_H = [1.6, 1.6, 1.45, 1.65, 1.9, 2.3, 3.15, 1.9];
+const PLAYER_BOX: Record<TravelMode, [halfWidth: number, halfLength: number]> = { walk: [0.4, 0.4], motorbike: [0.45, 1], car: [0.95, 2.3], boat: [1.5, 4.5], plane: [5.4, 4.3] };
 
 const V = './models/vehicles/';
 const CARS = ['city', 'camry', 'civic', 'tucson', 'carry', 'sprinter', 'bus', 'cyclo'] as const;
@@ -161,6 +173,14 @@ export class AmbientLife {
   /** onward roads per path end: [path * 2] = end of the polyline, [path * 2 + 1] = start */
   private readonly links: { path: number; dir: 1 | -1 }[][] = [];
   private readonly lastSpawn = new THREE.Vector3(1e9, 0, 0);
+  private readonly player = new THREE.Vector3(1e9, 0, 0);
+  private readonly playerDir = new THREE.Vector2(0, -1);
+  private playerBox = PLAYER_BOX.walk;
+  private playerSpeed = 0;
+  private playerJumped = false;
+  private zoneLen = 0;
+  private zoneX = 0;
+  private zoneZ = 0;
   private spawnR = 0;
   private frame = 0;
   private readonly frustum = new THREE.Frustum();
@@ -218,7 +238,6 @@ export class AmbientLife {
   }
 
   private extractRoadPaths(roadsData?: RoadsData): void {
-    this.addPath([[-337, -1], [340, -24]], 37.5);
     this.addPath([[-337, -1], [340, -24]], 37.5);
     this.addPath([[-284, -1200], [236, -1270]], 19.5);
     this.addPath([[-108, 1231], [641, 1126]], 34.5);
@@ -288,7 +307,7 @@ export class AmbientLife {
     this.cars = CARS.map(() => fc);
 
     const add = (bike: boolean, variant: number, color: number, speed: number, length: number, typeIdx: number): void => {
-      this.traffic.push({ pathIdx: typeIdx % this.paths.length, dist: 0, dir: 1, speed, laneOffset: 0, bike, variant, color, typeIdx, yaw: NaN, cur: speed, length, ox: 0, oz: 0, x: 1e9, z: 1e9, want: speed });
+      this.traffic.push({ pathIdx: typeIdx % this.paths.length, dist: 0, dir: 1, speed, laneOffset: 0, bike, variant, color, typeIdx, yaw: NaN, cur: speed, length, ox: 0, oz: 0, x: 1e9, y: 0, z: 1e9, want: speed, lane: 0, fx: 0, fz: -1, stuck: 0 });
     };
     for (let i = 0; i < this.countMotorbikes; i++) add(true, i % RIDERS.length, (i * 7) % BIKE_COLORS.length, 7.5 + Math.random() * 5.5, 2, i);
     for (let i = 0; i < this.countCars; i++) {
@@ -298,7 +317,7 @@ export class AmbientLife {
 
     // Spawn points every ~24 m and road-to-road links, so traffic lives around the viewer and flows through junctions
     this.paths.forEach((p, i) => {
-      for (let d = 10; d < p.totalLen - 8; d += 24) {
+      for (let d = 10; d < p.totalLen - 8; d += p.lift === undefined ? 12 : 24) {
         const q = this.samplePath(p, d);
         this.spawnPts.push({ path: i, dist: d, x: q.x, z: q.z });
       }
@@ -316,7 +335,7 @@ export class AmbientLife {
       for (const dir of [1, -1] as const) {
         const [x, z] = p.points[dir === 1 ? n - 1 : 0], [px, pz] = p.points[dir === 1 ? n - 2 : 1], l = Math.hypot(x - px, z - pz) || 1;
         this.links[i * 2 + (dir === 1 ? 0 : 1)] = ends
-          .filter((e) => e.path !== i && Math.hypot(e.x - x, e.z - z) < 16 && (e.dx * (x - px) + e.dz * (z - pz)) / l > -0.4)
+          .filter((e) => e.path !== i && Math.hypot(e.x - x, e.z - z) < (p.lift === undefined ? 34 : 16) && (e.dx * (x - px) + e.dz * (z - pz)) / l > -0.4)
           .map((e) => ({ path: e.path, dir: e.dir }));
       }
     });
@@ -337,7 +356,8 @@ export class AmbientLife {
     const v = this.viewer;
     const R = THREE.MathUtils.clamp(300 + v.y * 1.2, 330, 800);
     const moved = Math.hypot(v.x - this.lastSpawn.x, v.z - this.lastSpawn.z);
-    const jumped = moved > 160;
+    const jumped = moved > 160 || this.playerJumped;
+    this.playerJumped = false;
     if (moved > 45 || Math.abs(R - this.spawnR) > 80) {
       this.lastSpawn.copy(v);
       this.spawnR = R;
@@ -349,28 +369,147 @@ export class AmbientLife {
       if (budget <= 0) break;
       if (!jumped && Math.hypot(a.x - v.x, a.z - v.z) < this.spawnR * 1.45) continue;
       budget--;
+      let placed = false;
       for (let t = 0; t < 8; t++) {
         const p = this.nearPts[Math.floor(Math.random() * this.nearPts.length)];
         const d = Math.hypot(p.x - v.x, p.z - v.z);
         if (jumped ? Math.random() > 1.15 - d / this.spawnR : d < this.spawnR * 0.6 && this.isVisible(p.x, 6, p.z, d + 45, 8)) continue;
+        if (this.zoneDistance(p.x, p.z) < this.clearRadius(a)) continue;
         const dir: 1 | -1 = this.paths[p.path].oneway || Math.random() < 0.5 ? 1 : -1;
         const dist = p.dist + Math.random() * 12;
         a.pathIdx = p.path;
         const lane = this.laneFor(a);
         if (this.traffic.some((o) => o !== a && o.pathIdx === p.path && o.dir === dir && Math.abs(o.dist - dist) < (o.length + a.length) / 2 + 2 && Math.abs(o.laneOffset - lane) < 1.5)) continue;
-        Object.assign(a, { dist, dir, laneOffset: lane, yaw: NaN, cur: a.speed, ox: 0, oz: 0, x: p.x, z: p.z });
+        Object.assign(a, { dist, dir, laneOffset: lane, lane, yaw: NaN, cur: a.speed, want: a.speed, ox: 0, oz: 0, x: p.x, z: p.z, stuck: 0 });
+        placed = true;
         break;
       }
+      if (!placed) a.x = 1e9; // waits off stage for a free spot
     }
+  }
+
+  /** Player state for this frame; traffic keeps clear of the player and of the view line from the chase camera */
+  setPlayer(p: { position: THREE.Vector3; heading: number; speed: number; mode: TravelMode }): void {
+    this.playerJumped ||= Math.hypot(p.position.x - this.player.x, p.position.z - this.player.z) > 25;
+    this.player.copy(p.position);
+    this.playerDir.set(Math.sin(p.heading), -Math.cos(p.heading));
+    this.playerSpeed = p.speed;
+    this.playerBox = PLAYER_BOX[p.mode];
+  }
+
+  private halfW(a: TrafficAgent): number {
+    return a.bike ? 0.42 : CAR_HALF_W[a.variant];
+  }
+
+  private clearRadius(a: TrafficAgent): number {
+    return a.bike ? 22 : a.variant === BUS || a.variant === 5 ? 75 : 32;
+  }
+
+  /** The camera only counts while it follows the player */
+  private updateZone(): void {
+    const p = this.player, v = this.viewer, d = Math.hypot(v.x - p.x, v.z - p.z);
+    this.zoneLen = d < 32 ? d : 0;
+    this.zoneX = d > 0.01 ? (v.x - p.x) / d : 0;
+    this.zoneZ = d > 0.01 ? (v.z - p.z) / d : 0;
+  }
+
+  /** Ground distance to the player-camera line */
+  private zoneDistance(x: number, z: number): number {
+    const dx = x - this.player.x, dz = z - this.player.z;
+    const t = THREE.MathUtils.clamp(dx * this.zoneX + dz * this.zoneZ, 0, this.zoneLen);
+    return Math.hypot(dx - this.zoneX * t, dz - this.zoneZ * t);
+  }
+
+  /**
+   * Highest speed that still lets a vehicle stop short of the player and the camera behind them; steers it to a free
+   * lane when the player is in its way or closing in from behind.
+   */
+  private yieldToPlayer(a: TrafficAgent, x: number, z: number): number {
+    if (Math.abs(a.y - this.player.y) > 6) return Infinity;
+    const dx = this.player.x - x, dz = this.player.z - z;
+    if (dx * dx + dz * dz > 90 * 90) return Infinity;
+    const hw = this.halfW(a), [pw, pl] = this.playerBox;
+    // player velocity along the vehicle
+    const heading = this.playerDir.x * a.fx + this.playerDir.y * a.fz;
+    const vp = this.playerSpeed * heading;
+    const c = Math.abs(heading), reachL = pl * c + pw * (1 - c), reachW = pw * c + pl * (1 - c);
+    let limit = Infinity, blocked = false, beside = 0, lo = Infinity, hi = -Infinity;
+    const n = this.zoneLen > 0 ? 6 : 0;
+    for (let i = 0; i <= n; i++) {
+      const t = n ? (i / n) * (this.zoneLen + 1.5) : 0;
+      const px = dx + this.zoneX * t, pz = dz + this.zoneZ * t;
+      const along = px * a.fx + pz * a.fz, lat = pz * a.fx - px * a.fz;
+      // room to pass grows towards the camera, and with the size of the vehicle
+      const w = (i ? 0.8 + i / n : reachW + 0.35) + (a.variant === BUS && !a.bike ? 0.9 : 0);
+      lo = Math.min(lo, lat - w);
+      hi = Math.max(hi, lat + w);
+      if (Math.abs(lat) > hw + w) continue;
+      const gap = along - a.length / 2 - (i ? 1.2 : reachL + 1.6);
+      if (gap < 0 && along > -reachL - a.length / 2) beside = lat;
+      // already alongside with a clear gap: carry on
+      if (gap < 0 && Math.abs(lat) > hw + (i ? 0.3 : reachW + 0.1)) continue;
+      if (along > 0) limit = Math.min(limit, Math.max(0, vp) + Math.sqrt(Math.max(0, 7 * gap)));
+      if (along > 0 ? gap < 45 && vp < a.speed - 1.5 : along > -40 && vp > a.cur + 1) blocked = true;
+    }
+    if (blocked && (a.typeIdx + this.frame) % 5 === 0) {
+      // nearest lane that passes the player with room to spare
+      const [l0, l1] = this.laneRange(a);
+      let best = NaN;
+      for (const off of [a.laneOffset + lo - hw - 0.5, a.laneOffset + hi + hw + 0.5]) {
+        if (beside && off < a.laneOffset !== beside > 0) continue; // never across the player
+        if (off < l0 || off > l1 || (best === best && Math.abs(off - a.laneOffset) > Math.abs(best - a.laneOffset))) continue;
+        if (this.traffic.some((o) => o !== a && o.pathIdx === a.pathIdx && o.dir === a.dir && Math.abs(o.dist - a.dist) < (o.length + a.length) / 2 + 3 && Math.abs(o.laneOffset - off) < this.halfW(o) + hw + 0.3)) continue;
+        best = off;
+      }
+      if (best === best) a.lane = best;
+    }
+    return limit;
+  }
+
+  /** Would this vehicle touch the player, or stand in or right in front of the chase camera? */
+  private inZone(x: number, y: number, z: number, fx: number, fz: number, hl: number, hw: number, h: number): boolean {
+    const v = this.viewer, dx = v.x - x, dz = v.z - z;
+    const cx = Math.max(0, Math.abs(dx * fx + dz * fz) - hl), cz = Math.max(0, Math.abs(dz * fx - dx * fz) - hw), cy = Math.max(0, v.y - y - h);
+    if (v.y > y - 1 && cx * cx + cz * cz + cy * cy < 1.7 * 1.7) return true;
+    if (Math.abs(y - this.player.y) > 6) return false;
+    for (let i = 0; i <= 8; i++) {
+      const t = (i / 8) * this.zoneLen, px = this.player.x + this.zoneX * t - x, pz = this.player.z + this.zoneZ * t - z;
+      const py = this.player.y + 0.8 + (this.zoneLen ? (v.y - this.player.y - 0.8) * (i / 8) : 0);
+      const pad = i ? 0.25 : Math.min(...this.playerBox) * 0.8;
+      if (py < y + h + 0.2 && Math.abs(px * fx + pz * fz) < hl + pad && Math.abs(pz * fx - px * fz) < hw + pad) return true;
+      if (!this.zoneLen) break;
+    }
+    return false;
+  }
+
+  /** Usable lateral positions on this vehicle's side of the road */
+  private laneRange(a: TrafficAgent): [number, number] {
+    const p = this.paths[a.pathIdx], half = p.width / 2, w = this.halfW(a);
+    if (p.width > 28 && !p.oneway) return [4.6 + w, 13.6];
+    const kerb = half - (p.width >= 11 ? 1.9 : 0.35) - w;
+    return [p.oneway ? -half + 0.5 + w : Math.min(kerb, w + 0.2), kerb];
   }
 
   /** Follow the vehicle ahead instead of driving through it (each agent looks up every 6th frame) */
   private target(a: TrafficAgent): number {
     let want = a.speed;
     for (const o of this.traffic) {
-      if (o === a || o.pathIdx !== a.pathIdx || o.dir !== a.dir) continue;
-      const ds = (o.dist - a.dist) * a.dir;
-      if (ds <= 0 || ds > 35 || Math.abs(o.laneOffset - a.laneOffset) > (o.bike && a.bike ? 0.75 : 1.6)) continue;
+      if (o === a || o.x > 1e8) continue;
+      let ds: number, lat: number;
+      if (o.pathIdx === a.pathIdx) {
+        if (o.dir !== a.dir) continue;
+        ds = (o.dist - a.dist) * a.dir;
+        lat = o.laneOffset - a.laneOffset;
+      } else {
+        // the next road of a junction
+        const dx = o.x - a.x, dz = o.z - a.z;
+        if (Math.abs(dx) > 16 || Math.abs(dz) > 16 || o.fx * a.fx + o.fz * a.fz < 0.4) continue;
+        ds = dx * a.fx + dz * a.fz;
+        lat = dz * a.fx - dx * a.fz;
+        // each ahead of the other where two roads merge: one of them goes first
+        if (-dx * o.fx - dz * o.fz > 0 && a.typeIdx < o.typeIdx) continue;
+      }
+      if (ds <= 0 || ds > 35 || Math.abs(lat) > (o.bike && a.bike ? 0.75 : 1.7)) continue;
       want = Math.min(want, o.cur + (ds - (o.length + a.length) / 2 - 1.6) * 0.7);
     }
     return Math.max(0, want);
@@ -389,7 +528,7 @@ export class AmbientLife {
     const allRoads = roads?.roads ?? [];
     for (let rIdx = 0; rIdx < allRoads.length; rIdx++) {
       const r = allRoads[rIdx];
-      if (r.bridge || !drivableCls.has(r.cls)) continue;
+      if (!drivableCls.has(r.cls)) continue;
       const half = (r.width || 7) / 2;
       for (let i = 1; i < r.points.length; i++) {
         const [ax, az] = r.points[i - 1], [bx, bz] = r.points[i];
@@ -409,18 +548,34 @@ export class AmbientLife {
         }
       }
     }
-    const hitsOtherRoad = (x: number, z: number, roadIdx: number, margin: number): boolean => {
+    // the hero bridge decks reach further onto the banks than the mapped bridge ways
+    for (const p of this.paths) {
+      if (p.lift !== undefined) continue;
+      const [[ax, az], [bx, bz]] = p.points, n = Math.ceil(Math.hypot(bx - ax, bz - az) / 20);
+      for (let i = 0; i < n; i++) {
+        const q = (k: number): [number, number] => [ax + ((bx - ax) * k) / n, az + ((bz - az) * k) / n];
+        const [sx, sz] = q(i), [ex, ez] = q(i + 1), half = p.width / 2;
+        const seg: RoadSeg = { ax: sx, az: sz, bx: ex, bz: ez, half, roadIdx: -1 };
+        for (let cx = Math.floor((Math.min(sx, ex) - half - 3) / cellSize); cx <= Math.floor((Math.max(sx, ex) + half + 3) / cellSize); cx++)
+          for (let cz = Math.floor((Math.min(sz, ez) - half - 3) / cellSize); cz <= Math.floor((Math.max(sz, ez) + half + 3) / cellSize); cz++) {
+            const k = `${cx},${cz}`;
+            grid.get(k)?.push(seg) ?? grid.set(k, [seg]);
+          }
+      }
+    }
+    /** `ownMargin` also tests the road's own carriageway (inside of bends) */
+    const hitsOtherRoad = (x: number, z: number, roadIdx: number, margin: number, ownMargin?: number): boolean => {
       const cx = Math.floor(x / cellSize), cz = Math.floor(z / cellSize);
       const list = grid.get(`${cx},${cz}`);
       if (!list) return false;
       for (let i = 0; i < list.length; i++) {
         const s = list[i];
-        if (s.roadIdx === roadIdx) continue;
+        if (s.roadIdx === roadIdx && ownMargin === undefined) continue;
         const dx = s.bx - s.ax, dz = s.bz - s.az;
         const lenSq = dx * dx + dz * dz;
         const t = lenSq > 1e-4 ? Math.max(0, Math.min(1, ((x - s.ax) * dx + (z - s.az) * dz) / lenSq)) : 0;
         const px = s.ax + dx * t, pz = s.az + dz * t;
-        const lim = s.half + margin;
+        const lim = s.half + (s.roadIdx === roadIdx ? ownMargin! : margin);
         if ((x - px) * (x - px) + (z - pz) * (z - pz) < lim * lim) return true;
       }
       return false;
@@ -445,9 +600,22 @@ export class AmbientLife {
           const w = half + 1.0;
           const wax = ax + nx * w + tx * 5, waz = az + nz * w + tz * 5;
           const wbx = bx + nx * w - tx * 5, wbz = bz + nz * w - tz * 5;
-          const wmx = (wax + wbx) * 0.5, wmz = (waz + wbz) * 0.5;
-          if (!hitsOtherRoad(wmx, wmz, rIdx, 0.35)) {
-            this.walkPaths.push({ ax: wax, az: waz, bx: wbx, bz: wbz, len: L - 10, seed: rnd() });
+          // strollers keep to the longest stretch of pavement that no carriageway crosses
+          const wl = Math.hypot(wbx - wax, wbz - waz), steps = Math.ceil(wl / 2);
+          let from = -1, b0 = 0, b1 = -1;
+          for (let k = 0; k <= steps + 1; k++) {
+            const ok = k <= steps && !hitsOtherRoad(wax + ((wbx - wax) * k) / steps, waz + ((wbz - waz) * k) / steps, rIdx, 0.5, 0.4);
+            if (ok && from < 0) from = k;
+            if (!ok && from >= 0) {
+              if (k - 1 - from > b1 - b0) [b0, b1] = [from, k - 1];
+              from = -1;
+            }
+          }
+          const seed = rnd();
+          if (((b1 - b0) / steps) * wl > 12) {
+            const at = (k: number): [number, number] => [wax + ((wbx - wax) * k) / steps, waz + ((wbz - waz) * k) / steps];
+            const [p0, p1] = [at(b0), at(b1)];
+            this.walkPaths.push({ ax: p0[0], az: p0[1], bx: p1[0], bz: p1[1], len: Math.hypot(p1[0] - p0[0], p1[1] - p0[1]), seed });
           }
           for (let s = 8 + rnd() * 14; s < L - 8; s += 12 + rnd() * 34) {
             if (rnd() < 0.2 && r.cls !== 'residential') {
@@ -470,7 +638,7 @@ export class AmbientLife {
                 const o = half + 1.25 + rnd() * 0.12;
                 const sx = ax + tx * (s + k * 0.72) + nx * o;
                 const sz = az + tz * (s + k * 0.72) + nz * o;
-                if (hitsOtherRoad(sx, sz, rIdx, 0.65)) continue;
+                if (hitsOtherRoad(sx, sz, rIdx, 0.95, 0.6)) continue;
                 this.spots.push({
                   x: sx,
                   z: sz,
@@ -712,6 +880,7 @@ export class AmbientLife {
       if (y < 0.25 || this.world.getRoofHeight(s.x, s.z) > 0) continue;
       const d = Math.hypot(s.x - v.x, y - v.y, s.z - v.z);
       if (!this.isVisible(s.x, y, s.z, d, 2.5)) continue;
+      if (d < 30 && this.inZone(s.x, y, s.z, -Math.sin(s.yaw), -Math.cos(s.yaw), s.car ? 2.3 : 0.9, s.car ? 0.95 : 0.4, s.car ? 1.7 : 1.1)) continue;
       this.dummy.position.set(s.x, y, s.z);
       this.dummy.rotation.set(0, s.yaw, s.car ? 0 : 0.08);
       this.dummy.scale.setScalar(1);
@@ -745,6 +914,7 @@ export class AmbientLife {
         if (y < 0.25 || this.world.getRoofHeight(x, z) > 0) continue;
         const d = Math.hypot(x - this.viewer.x, y - this.viewer.y, z - this.viewer.z);
         if (d > 170 || !this.isVisible(x, y, z, d, 1.4)) continue;
+        if (d < 30 && this.inZone(x, y, z, ux, uz, 0.25, 0.25, 1.75)) continue;
         const fade = still ? 1 : Math.min(1, u * 1.5, (p.len - u) * 1.5);
         this.dummy.position.set(x, y, z);
         this.dummy.rotation.set(0, still ? h * 40 : Math.atan2(-ux * dir, -uz * dir), 0);
@@ -809,11 +979,19 @@ export class AmbientLife {
 
     for (const f of this.fleets()) f.begin();
 
+    this.updateZone();
     this.repopulate();
     this.frame++;
     for (const a of this.traffic) {
       if ((this.frame + a.typeIdx) % 6 === 0) a.want = this.target(a);
-      a.cur += (a.want - a.cur) * Math.min(1, dt * 2.5);
+      a.cur += (a.want - a.cur) * Math.min(1, dt * (a.want < a.cur ? 6 : 1.6));
+      if (a.x < 1e8) {
+        a.cur = Math.min(a.cur, this.yieldToPlayer(a, a.x, a.z));
+        // turning at a junction: the lane being slid into has to be free as well
+        if (Math.abs(a.ox) + Math.abs(a.oz) > 0.3) a.cur = Math.min(a.cur, this.yieldToPlayer(a, a.x - a.ox, a.z - a.oz));
+      }
+      a.laneOffset += THREE.MathUtils.clamp(a.lane - a.laneOffset, -1, 1) * Math.min(1, dt * THREE.MathUtils.clamp(a.cur * 0.35, 0.7, 2.4));
+      a.stuck = a.cur < 0.3 ? a.stuck + dt : 0;
       a.dist += a.dir * a.cur * dt;
       let path = this.paths[a.pathIdx];
       if (a.dist > path.totalLen || a.dist < 0) {
@@ -824,11 +1002,16 @@ export class AmbientLife {
           a.dir = n.dir;
           path = this.paths[n.path];
           a.dist = n.dir === 1 ? 0 : path.totalLen;
-          a.laneOffset = this.laneFor(a);
+          // keep the line through the junction: carry the position over and pick the closest lane
+          const e = this.samplePath(path, a.dist);
+          const dx = a.x - e.x, dz = a.z - e.z;
+          a.dist = THREE.MathUtils.clamp(a.dist + THREE.MathUtils.clamp(dx * e.tx + dz * e.tz, -8, 8), 0, path.totalLen);
+          a.lane = this.laneFor(a);
+          a.laneOffset = THREE.MathUtils.clamp((dz * e.tx - dx * e.tz) * a.dir, ...this.laneRange(a));
           const s = this.samplePath(path, a.dist);
           a.ox = a.x - (s.x - s.tz * a.dir * a.laneOffset);
           a.oz = a.z - (s.z + s.tx * a.dir * a.laneOffset);
-        } else if (path.oneway) {
+        } else if (path.oneway || Math.hypot(a.x - this.viewer.x, a.z - this.viewer.z) > 60) {
           a.dist = 0;
           a.x = 1e9; // re-enters somewhere near the viewer
           continue;
@@ -839,8 +1022,8 @@ export class AmbientLife {
       }
       if (a.x > 1e8) continue;
       const s = this.samplePath(path, a.dist);
-      const fx = s.tx * a.dir, fz = s.tz * a.dir;
-      const slip = Math.exp(-dt * 1.4);
+      const fx = (a.fx = s.tx * a.dir), fz = (a.fz = s.tz * a.dir);
+      const slip = Math.exp(-dt * Math.min(2.4, a.cur * 0.6));
       a.ox *= slip;
       a.oz *= slip;
       const wx = (a.x = s.x - fz * a.laneOffset + a.ox), wz = (a.z = s.z + fx * a.laneOffset + a.oz);
@@ -850,7 +1033,13 @@ export class AmbientLife {
         continue;
       }
       const wy = path.lift === undefined ? Math.max(0.25, this.world.getSurfaceHeight(wx, wz)) : this.roadHeight(s.x, s.z, -s.tz * a.dir * Math.sign(a.laneOffset), s.tx * a.dir * Math.sign(a.laneOffset), path.width / 2, Math.hypot(wx - s.x, wz - s.z), path.lift);
+      a.y = wy;
       const d = Math.hypot(dx, wy - this.viewer.y, dz);
+      // a queue behind a parked player dissolves once nobody is looking
+      if (a.stuck > 9 && d > 14 && !this.frustum.intersectsSphere(this.sphere.set(this.dummy.position.set(wx, wy + 1, wz), a.length))) {
+        a.x = 1e9;
+        continue;
+      }
       // ease into bends instead of snapping at road vertices
       const yaw = Math.atan2(-fx, -fz);
       let turn = Number.isNaN(a.yaw) ? 0 : yaw - a.yaw;
@@ -858,6 +1047,10 @@ export class AmbientLife {
       if (Number.isNaN(a.yaw) || Math.abs(turn) > 2) a.yaw = yaw;
       else a.yaw += turn * Math.min(1, dt * 5);
       if (!this.isVisible(wx, wy, wz, d, a.variant === BUS ? 6.5 : 3.5)) continue;
+      if (d < 45 && this.inZone(wx, wy, wz, fx, fz, a.length / 2, this.halfW(a), a.bike ? 1.8 : CAR_H[a.variant])) {
+        if (a.stuck > 2) a.x = 1e9;
+        continue;
+      }
 
       this.dummy.position.set(wx, wy, wz);
       this.dummy.rotation.set(0, a.yaw, a.bike ? THREE.MathUtils.clamp(turn * 0.6, -0.3, 0.3) : 0);

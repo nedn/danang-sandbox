@@ -170,7 +170,7 @@ export const LANDMARKS: LandmarkPreset[] = [
     spawnLon: 108.225817,
     yOffset: 11.0,
     defaultMode: 'motorbike',
-    heading: 1.46,
+    heading: 1.43,
     camPitch: -0.05,
     description: 'Soaring 145m slanted sail pylon spanning the Han River right beside the Sun Wheel.',
   },

@@ -288,6 +288,7 @@ export class DaNangApp {
       this.frameDt = dt;
       this.updateNearPlane();
       this.world.update(dt, this.camera);
+      this.landmarks?.ambientLife.setPlayer(this.gameplay.player.getState());
       this.landmarks?.update(dt, this.elapsed, this.world.getNightFactor(), this.camera);
     }
   }
